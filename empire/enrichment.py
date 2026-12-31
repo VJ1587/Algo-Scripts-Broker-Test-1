@@ -12,6 +12,14 @@ def relevant(group, symbol):
     s = symbol.upper().replace(":", "").replace("_", "")
     if group.startswith("currency_"):
         return group[9:] in s
+    from .precious_metals import metal_for
+    metal = metal_for(symbol)
+    if group == "precious_metals":
+        return metal is not None
+    if group in ("silver", "platinum", "palladium"):
+        return metal == group
+    if group in ("usd_funding", "us_macro") and metal:
+        return True
     if group == "gold":
         return s in ("GOLD", "XAUUSD", "GC", "MGC")
     if group == "equity_us":
@@ -59,7 +67,11 @@ def research_context(symbols, prices, decision_time, path=None):
             Path(__file__).resolve().parents[3] / "data" / "research" / "scanner_inputs.json",
         )
     )
+    from .precious_metals import precious_metals_context
+    metals = precious_metals_context(symbols, decision_time,
+        Path(__file__).resolve().parents[3] / "data/research/precious_metals_fundamentals.json")
     result = {
+        "precious_metals": metals,
         "contract_version": "1.0",
         "decision_time": str(decision_time),
         "basis": "retrospective revised-history associations; not causal evidence or backtest signals",

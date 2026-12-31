@@ -1,0 +1,440 @@
+//@version=6
+// =============================================================================
+// Futures Scalp: Double Bottom / Double Top (DB/DT)  v2.0.0 (November 8, 2026; structure msema-1)
+//                 (Pine v6 indicator; signals only, no orders)
+// Python source : futures_scalp_scanner.py  dbdt_trade(), find_swings()   SCALP_CODE_VERSION 0.2.0
+//                 (market_structure.py find_swings / alternating_upto, structure msema-1; decision
+//                 dev/decisions/0004). v1 (pivot_width pivots) is kept in
+//                 Algo-Scripts-Broker-Test-1-v1-pre-msema-structure/pine/futures_scalp/.
+// Config        : scalp_config.yaml  version scalp-cfg-0.4.0 (product profiles, structure block)
+//                 (setups.dbdt, structure, instruments, indicators.atr_len, atr_stop_mult)
+// MQL5          : mt5/Scripts/Futures_Scalp_Double_Bottom_Top.mq5
+//                 (generated from mt5/templates/scalp/Double_Bottom_Top.mql)
+// STATUS        : UNVERIFIED IN TRADINGVIEW. Written without a Pine compiler or runtime.
+//                 Compile in the Pine Editor and compare against Python output before use.
+//                 v2.0.0 swing block (f_confDist / f_swings) copied from
+//                 pine/kl_fib/kl_fib_confluence_setup_v2_0_0.pine; edited by hand, not compiled here.
+// -----------------------------------------------------------------------------
+// Evaluation model: every confirmed 5-minute chart bar is one Python scan with asof = that bar's
+//   close (f5.last = k = current chart bar). Signals are gated by barstate.isconfirmed. No
+//   request.security is used.
+// Chart: 5-minute, continuous front month (ES1!, NQ1!, CL1!, GC1!), back-adjustment off, full
+//   electronic session (Python: tvDatafeed fut_contract=1).
+// Session / timezone: this setup uses no session boundary.
+// Swings (v2.0.0, msema-1): the first bottom / top is the latest swing low / high of the chosen level
+//   (default internal: 2 bars left / 2 right, confirmed once price moves away by max(ATR14 x 1.0,
+//   5 ticks), cancelled by a new extreme first; a same-side swing replaces the last one only when more
+//   extreme; main: 4 / 4, ATR x 1.5, 10 ticks). It must sit within lookback_bars of the current bar.
+//   Swing ATR uses the Python-matching pyAtr (market_structure.wilder_atr), not ta.atr. Tick = the
+//   product rule tick. v1 used pivot_width 2 pivots (equal to the window extreme).
+// Indicators: ATR Wilder seeded with the mean of the first n true ranges from the second bar
+//   (scanner.atr). Hand-written because ta.atr seeds differently.
+// Rounding: Instrument.rt() half-even to the rule tick then decimals; risk_ticks / risk_usd
+//   half-even at 1 and 2 decimals.
+// Output fields: long_* (double bottom) and short_* (double top): status (2 AT LEVEL, 3 ARMED,
+//   0 none), entry, stop, target1, target2, risk_ticks, risk_usd, bar_time_utc.
+// Alerts: per side and status, fired when the (status, bar_time) key is new. ARMED alerts are
+//   extra (Python toasts only AT LEVEL); every bar is a new key here.
+// Not reproduced: the 1,200-bar fetch window (ATR seed at the window start in Python, at the first
+//   chart bar here), bar-count and stale-feed warnings, CSV / JSON output, toasts, loop.
+// =============================================================================
+indicator("Futures Scalp Double Bottom / Top v2.0.0 (msema-1)", shorttitle="FS DB/DT v2", overlay=true, max_bars_back=500)
+
+// ---------- Inputs: product profile (scalp_config.yaml instruments) ----------
+string G_PROD = "Product profile (instruments)"
+string productIn = input.string("Auto", "Product", options=["Auto", "ES", "NQ", "CL", "GC", "HG", "MES", "MNQ", "MCL", "MGC", "MHG", "XTIUSD", "XAUUSD", "XCUUSD"], group=G_PROD, tooltip="Auto uses the chart root. scalp-cfg-0.3.0 rule families: XTIUSD (OANDA WTICOUSD) = CL, XAUUSD = GC, XCUUSD and HG = CL rules with the copper tick. Micros (MES, MNQ, MCL, MGC, MHG) use the parent rules and tick_value / 10. CFD risk_usd is for a futures-sized position (1,000 bbl, 100 oz, 25,000 lb), as in Python.")
+float tickES = input.float(0.25, "tick ES", inline="tick1", group=G_PROD)
+float tickNQ = input.float(0.25, "NQ", inline="tick1", group=G_PROD)
+float tickCL = input.float(0.01, "tick CL", inline="tick2", group=G_PROD)
+float tickGC = input.float(0.10, "GC", inline="tick2", group=G_PROD)
+float tvES = input.float(12.50, "tick_value ES", inline="tv1", group=G_PROD)
+float tvNQ = input.float(5.00, "NQ", inline="tv1", group=G_PROD)
+float tvCL = input.float(10.00, "tick_value CL", inline="tv2", group=G_PROD)
+float tvGC = input.float(10.00, "GC", inline="tv2", group=G_PROD)
+float tickCU = input.float(0.0005, "tick HG / XCUUSD", inline="tick3", group=G_PROD)
+float tvCU = input.float(12.50, "tick_value", inline="tick3", group=G_PROD)
+
+// ---------- Inputs: indicators and risk ----------
+string G_IND = "indicators / risk"
+int atrLen = input.int(14, "atr_len", minval=1, group=G_IND)
+float atrStopMult = input.float(1.0, "atr_stop_mult", group=G_IND)
+
+// ---------- Inputs: setups.dbdt ----------
+string G_SET = "setups.dbdt"
+int moveES = input.int(40, "min_move_ticks ES", inline="mv1", group=G_SET)
+int moveNQ = input.int(120, "NQ", inline="mv1", group=G_SET)
+int moveCL = input.int(20, "min_move_ticks CL", inline="mv2", group=G_SET)
+int moveGC = input.int(30, "GC", inline="mv2", group=G_SET)
+int lookbackBars = input.int(60, "lookback_bars", minval=1, group=G_SET)
+int priorLookback = input.int(24, "prior_lookback_bars", minval=1, group=G_SET)
+float minBounceAtr = input.float(1.0, "min_bounce_atr", group=G_SET)
+float toleranceAtr = input.float(0.25, "tolerance_atr", group=G_SET)
+int tg1ES = input.int(8, "targets_ticks ES", inline="tgES", group=G_SET, tooltip="Second value 0 = no second target")
+int tg2ES = input.int(12, "", inline="tgES", group=G_SET)
+int tg1NQ = input.int(40, "targets_ticks NQ", inline="tgNQ", group=G_SET)
+int tg2NQ = input.int(0, "", inline="tgNQ", group=G_SET)
+int tg1CL = input.int(10, "targets_ticks CL", inline="tgCL", group=G_SET)
+int tg2CL = input.int(0, "", inline="tgCL", group=G_SET)
+int tg1GC = input.int(10, "targets_ticks GC", inline="tgGC", group=G_SET)
+int tg2GC = input.int(0, "", inline="tgGC", group=G_SET)
+
+// ---------- Inputs: structure levels (scalp_config.yaml structure, msema-1) ----------
+grpM  = "Structure levels (msema-1)"
+LV_MAIN = "Main"
+LV_INT  = "Internal"
+M_ATR = "ATR Only"
+M_FIX = "Fixed Only"
+M_MAX = "Max of ATR/Fixed"
+structLvl  = input.string(LV_INT, "First bottom / top swing level (setups.dbdt.structure_level)", options = [LV_MAIN, LV_INT], group = grpM)
+eqTolTicks = input.int(5, "Equal high/low tolerance (ticks)", minval = 0, group = grpM)
+iLeft      = input.int(2, "Internal left bars", minval = 1, group = grpM)
+iRight     = input.int(2, "Internal right bars", minval = 1, group = grpM)
+iUseAtr    = input.bool(true, "Internal use ATR", group = grpM)
+iAtrLen    = input.int(14, "Internal ATR length", minval = 1, group = grpM)
+iAtrMult   = input.float(1.0, "Internal ATR multiplier", minval = 0, step = 0.1, group = grpM)
+iFixTicks  = input.int(5, "Internal fixed ticks", minval = 0, group = grpM)
+iMode      = input.string(M_MAX, "Internal confirmation mode", options = [M_ATR, M_FIX, M_MAX], group = grpM)
+mLeft      = input.int(4, "Main left bars", minval = 1, group = grpM)
+mRight     = input.int(4, "Main right bars", minval = 1, group = grpM)
+mUseAtr    = input.bool(true, "Main use ATR", group = grpM)
+mAtrLen    = input.int(14, "Main ATR length", minval = 1, group = grpM)
+mAtrMult   = input.float(1.5, "Main ATR multiplier", minval = 0, step = 0.1, group = grpM)
+mFixTicks  = input.int(10, "Main fixed ticks", minval = 0, group = grpM)
+mMode      = input.string(M_MAX, "Main confirmation mode", options = [M_ATR, M_FIX, M_MAX], group = grpM)
+
+// ---------- Helpers mirroring Python ----------
+roundHalfEven(float x) =>
+    float f = math.floor(x)
+    float diff = x - f
+    diff > 0.5 ? f + 1 : diff < 0.5 ? f : f % 2 == 0 ? f : f + 1
+
+pyRound(float x, int nd) =>
+    float p = math.pow(10, nd)
+    roundHalfEven(x * p) / p
+
+tickDecimals(float tk) =>
+    int d = 0
+    while d < 10 and math.abs(tk * math.pow(10, d) - math.round(tk * math.pow(10, d))) > 1e-9
+        d += 1
+    d
+
+rt(float px, float tk, int dec) =>
+    pyRound(roundHalfEven(px / tk) * tk, dec)
+
+makeSignal(int sgn, float entry, float stop, float t1, float t2, float tk, int dec, float tv) =>
+    float e = rt(entry, tk, dec)
+    float s = na(stop) ? na : rt(stop, tk, dec)
+    float g1 = na(t1) ? na : rt(e + sgn * t1 * tk, tk, dec)
+    float g2 = na(t2) ? na : rt(e + sgn * t2 * tk, tk, dec)
+    float risk = na(s) ? na : pyRound(math.abs(e - s) / tk, 1)
+    float usd = na(risk) ? na : pyRound(risk * tv, 2)
+    [e, s, g1, g2, risk, usd]
+
+pick(string p, float es, float nq, float cl, float gc) =>
+    p == "ES" ? es : p == "NQ" ? nq : p == "CL" ? cl : gc
+
+pyAtr(int n) =>
+    var int cnt = 0
+    var float acc = 0.0
+    var float val = na
+    float tr = math.max(high - low, math.abs(high - close[1]), math.abs(low - close[1]))
+    cnt += 1
+    int t = cnt - 1
+    if t >= 1
+        if t < n
+            acc += tr
+        else if t == n
+            acc += tr
+            val := acc / n
+        else
+            val := ((n - 1) * val + tr) / n
+    val
+
+statusName(int s) =>
+    s == 1 ? "TRIGGERED" : s == 2 ? "AT LEVEL" : s == 3 ? "ARMED" : s == 4 ? "WATCH" : ""
+
+fmtPx(float x) =>
+    na(x) ? "" : str.tostring(x)
+
+// ---------- Product profile and chart checks ----------
+// scalp-cfg-0.3.0: OANDA CFDs and HG take the futures rule family (XTIUSD = CL, XAUUSD = GC, XCUUSD and HG = CL
+// with the copper tick); micro roots take the parent rules with tick_value / 10.
+string rootIn = productIn == "Auto" ? syminfo.root : productIn
+string root = rootIn == "WTICOUSD" ? "XTIUSD" : rootIn
+bool isMicro = root == "MES" or root == "MNQ" or root == "MCL" or root == "MGC" or root == "MHG"
+string prod = isMicro ? str.substring(root, 1) : root
+bool isCopper = prod == "HG" or prod == "XCUUSD"
+string fam = prod == "XTIUSD" or isCopper ? "CL" : prod == "XAUUSD" ? "GC" : prod
+if fam != "ES" and fam != "NQ" and fam != "CL" and fam != "GC"
+    runtime.error("Product profile: chart root " + syminfo.root + " is not ES, NQ, CL, GC, HG, their micros, XTIUSD (WTICOUSD), XAUUSD or XCUUSD. Pick the product in the inputs.")
+if timeframe.in_seconds() != 300
+    runtime.error("Use a 5-minute chart: dbdt_trade() scans completed 5m bars.")
+float tick = isCopper ? tickCU : pick(fam, tickES, tickNQ, tickCL, tickGC)
+float tickValue = (isCopper ? tvCU : pick(fam, tvES, tvNQ, tvCL, tvGC)) * (isMicro ? 0.1 : 1.0)
+int dec = tickDecimals(tick)
+float minMoveTicks = pick(fam, moveES, moveNQ, moveCL, moveGC)
+float tg1 = pick(fam, tg1ES, tg1NQ, tg1CL, tg1GC)
+float tg2raw = pick(fam, tg2ES, tg2NQ, tg2CL, tg2GC)
+float tg2 = tg2raw > 0 ? tg2raw : na
+
+// ---------- Indicators ----------
+float atr5 = pyAtr(atrLen)
+
+// ---------- Swing structure (msema-1, market_structure.py rules 1-4) ----------
+// Block copied from pine/kl_fib/kl_fib_confluence_setup_v2_0_0.pine (f_confDist / f_swings). Changes: the
+// swing ATR is pyAtr (Python wilder_atr) instead of ta.atr, and the unused ta.atr(14) output is dropped.
+float structTick = tick
+float structTol = eqTolTicks * tick
+
+f_confDist(float atrK, bool useA, int fixT, float mult, string cMode) =>
+    float fixd = fixT * structTick
+    float ad = na(atrK) ? fixd : atrK * mult
+    float r = cMode == M_ATR ? (useA ? ad : fixd) : cMode == M_FIX ? fixd : (useA ? math.max(ad, fixd) : fixd)
+    math.max(r, structTick)
+
+f_swings(simple string lvl) =>
+    bool   isMain = lvl == LV_MAIN
+    int    L      = isMain ? mLeft : iLeft
+    int    R      = isMain ? mRight : iRight
+    bool   useA   = isMain ? mUseAtr : iUseAtr
+    float  mult   = isMain ? mAtrMult : iAtrMult
+    int    fixT   = isMain ? mFixTicks : iFixTicks
+    string cMode  = isMain ? mMode : iMode
+    float  atrS   = pyAtr(isMain ? mAtrLen : iAtrLen)
+    // active candidates
+    var bool  hA = false
+    var float hP = na
+    var int   hK = na
+    var int   hT = na
+    var float hD = na
+    var bool  lA = false
+    var float lP = na
+    var int   lK = na
+    var int   lT = na
+    var float lD = na
+    // committed sequence
+    var int   lastSide  = 0
+    var float lastSideP = na
+    var int   lastIdx   = -1
+    var float h1  = na
+    var float h2  = na
+    var float h3  = na
+    var int   h1t = na
+    var int   h1i = na
+    var float l1  = na
+    var float l2  = na
+    var float l3  = na
+    var int   l1t = na
+    var int   l1i = na
+    bool newH = false
+    bool newL = false
+    bool hRep = false
+    bool lRep = false
+    // 1. candidate R bars back, only after the last committed swing
+    if bar_index >= L + R and bar_index - R > lastIdx
+        float ph = high[R]
+        float pl = low[R]
+        bool isH = true
+        bool isL = true
+        for q = 1 to L
+            isH := isH and ph > high[R + q]
+            isL := isL and pl < low[R + q]
+        for q = 1 to R
+            isH := isH and ph >= high[R - q]
+            isL := isL and pl <= low[R - q]
+        float dist = f_confDist(atrS[R], useA, fixT, mult, cMode)
+        if isH and (not hA or ph >= hP)
+            hA := true
+            hP := ph
+            hK := bar_index - R
+            hT := time[R]
+            hD := dist
+        if isL and (not lA or pl <= lP)
+            lA := true
+            lP := pl
+            lK := bar_index - R
+            lT := time[R]
+            lD := dist
+    // 2. high candidate: cancelled by a higher high, confirmed by a low hD below it
+    if hA
+        if high > hP
+            hA := false
+        else if low <= hP - hD
+            if lastSide != 1 or hP > lastSideP
+                if lastSide != 1
+                    h3 := h2
+                    h2 := h1
+                else
+                    hRep := true
+                h1  := hP
+                h1t := hT
+                h1i := hK
+                newH := true
+                lastSide  := 1
+                lastSideP := hP
+                lastIdx   := hK
+                if lA and lK <= hK
+                    lA := false
+            hA := false
+    // 3. low candidate, after the high
+    if lA
+        if low < lP
+            lA := false
+        else if high >= lP + lD
+            if lastSide != -1 or lP < lastSideP
+                if lastSide != -1
+                    l3 := l2
+                    l2 := l1
+                else
+                    lRep := true
+                l1  := lP
+                l1t := lT
+                l1i := lK
+                newL := true
+                lastSide  := -1
+                lastSideP := lP
+                lastIdx   := lK
+                if hA and hK <= lK
+                    hA := false
+            lA := false
+    int s = 0
+    if h1 - h2 > structTol and l1 - l2 > structTol and close >= l1
+        s := 1
+    else if h2 - h1 > structTol and l2 - l1 > structTol and close <= h1
+        s := -1
+    [s, h1, h2, h3, l1, l2, l3, h1t, l1t, newH, newL, h1i, l1i, hRep, lRep]
+
+// Swings of the chosen level as of this bar's close (alternating_upto(find_swings(...), k) in Python).
+// Called on every bar at global scope so its var state advances bar by bar.
+[swS, swH1, swH2, swH3, swL1, swL2, swL3, swH1t, swL1t, swNewH, swNewL, swH1i, swL1i, swHRep, swLRep] = f_swings(structLvl)
+
+// ---------- Scan (dbdt_trade) ----------
+int lStatus = 0
+float lEntry = na
+float lStop = na
+float lT1 = na
+float lT2 = na
+float lRisk = na
+float lUsd = na
+float lBarTime = na
+int sStatus = 0
+float sEntry = na
+float sStop = na
+float sT1 = na
+float sT2 = na
+float sRisk = na
+float sUsd = na
+float sBarTime = na
+string noteTxt = ""
+
+if barstate.isconfirmed and bar_index >= 40 and not na(atr5)
+    float move = minMoveTicks * tick
+    float tol = toleranceAtr * atr5
+    float bounce = minBounceAtr * atr5
+    int sd = 1
+    while sd >= -1
+        // v2.0.0: first test = the latest swing low (long) / high (short) of the structure level, within
+        // lookback_bars (o1 = k - k1 bars back); Python skips k1 + 1 >= k, hence o1 > 1 below
+        int swIdx = sd == 1 ? swL1i : swH1i
+        int o1 = na(swIdx) ? -1 : bar_index - swIdx
+        if o1 > lookbackBars
+            o1 := -1
+        if o1 > 1
+            float lvl = sd == 1 ? low[o1] : high[o1]
+            // prior move: bars max(0, k1 - prior_lookback) .. k1 - 1
+            int preEnd = math.min(o1 + priorLookback, bar_index)
+            float preExt = sd == 1 ? high[o1 + 1] : low[o1 + 1]
+            int q = o1 + 2
+            while q <= preEnd
+                preExt := sd == 1 ? math.max(preExt, high[q]) : math.min(preExt, low[q])
+                q += 1
+            float priorMove = sd == 1 ? preExt - lvl : lvl - preExt
+            if priorMove >= move
+                // bounce over bars k1 + 1 .. k - 1
+                float midExt = sd == 1 ? high[o1 - 1] : low[o1 - 1]
+                int m = o1 - 2
+                while m >= 1
+                    midExt := sd == 1 ? math.max(midExt, high[m]) : math.min(midExt, low[m])
+                    m -= 1
+                float bounced = sd == 1 ? midExt - lvl : lvl - midExt
+                // broken: a close beyond the level by more than the tolerance, bars k1 + 1 .. k
+                bool broken = false
+                int b = o1 - 1
+                while b >= 0
+                    if sd == 1 ? close[b] < lvl - tol : close[b] > lvl + tol
+                        broken := true
+                    b -= 1
+                if bounced >= bounce and not broken
+                    bool at = sd == 1 ? low <= lvl + tol : high >= lvl - tol
+                    [e, s, g1, g2, rk, usd] = makeSignal(sd, lvl, lvl - sd * atrStopMult * atr5, tg1, tg2, tick, dec, tickValue)
+                    string nm = (sd == 1 ? "Double Bottom" : "Double Top") + ": first test " + str.format_time(time[o1], "HH:mm", "UTC") + "Z after a " + str.tostring(priorMove / tick, "#") + "-tick move; bounce " + str.tostring(bounced / tick, "#") + " ticks\n"
+                    noteTxt := noteTxt + nm
+                    if sd == 1
+                        lStatus := at ? 2 : 3
+                        lEntry := e
+                        lStop := s
+                        lT1 := g1
+                        lT2 := g2
+                        lRisk := rk
+                        lUsd := usd
+                        lBarTime := time
+                    else
+                        sStatus := at ? 2 : 3
+                        sEntry := e
+                        sStop := s
+                        sT1 := g1
+                        sT2 := g2
+                        sRisk := rk
+                        sUsd := usd
+                        sBarTime := time
+        sd -= 2
+
+// ---------- Plots named like the Python Signal fields ----------
+plot(lStatus, "long_status", display=display.data_window)
+plot(lEntry, "long_entry", color=color.teal, style=plot.style_circles, linewidth=2, display=display.pane + display.data_window)
+plot(lStop, "long_stop", color=color.red, style=plot.style_cross, display=display.pane + display.data_window)
+plot(lT1, "long_target1", color=color.lime, style=plot.style_circles, display=display.data_window)
+plot(lT2, "long_target2", display=display.data_window)
+plot(lRisk, "long_risk_ticks", display=display.data_window)
+plot(lUsd, "long_risk_usd", display=display.data_window)
+plot(lBarTime, "long_bar_time_utc", display=display.data_window)
+plot(sStatus, "short_status", display=display.data_window)
+plot(sEntry, "short_entry", color=color.maroon, style=plot.style_circles, linewidth=2, display=display.pane + display.data_window)
+plot(sStop, "short_stop", color=color.red, style=plot.style_cross, display=display.pane + display.data_window)
+plot(sT1, "short_target1", color=color.lime, style=plot.style_circles, display=display.data_window)
+plot(sT2, "short_target2", display=display.data_window)
+plot(sRisk, "short_risk_ticks", display=display.data_window)
+plot(sUsd, "short_risk_usd", display=display.data_window)
+plot(sBarTime, "short_bar_time_utc", display=display.data_window)
+plot(atr5, "atr_5m", display=display.data_window)
+
+plotshape(lStatus == 2, "Double bottom AT LEVEL", shape.triangleup, location.belowbar, color=color.green, size=size.small, text="DB", display=display.pane)
+plotshape(sStatus == 2, "Double top AT LEVEL", shape.triangledown, location.abovebar, color=color.red, size=size.small, text="DT", display=display.pane)
+
+// ---------- Alerts: new (status, bar_time) keys per side ----------
+var float lastKeyL = 0.0
+var float lastKeyS = 0.0
+float keyL = lStatus > 0 ? lStatus * 1e13 + lBarTime : 0.0
+float keyS = sStatus > 0 ? sStatus * 1e13 + sBarTime : 0.0
+bool newL = lStatus > 0 and keyL != lastKeyL
+bool newS = sStatus > 0 and keyS != lastKeyS
+if lStatus > 0
+    lastKeyL := keyL
+if sStatus > 0
+    lastKeyS := keyS
+alertcondition(newL and lStatus == 2, "Double bottom AT LEVEL", 'Futures scalp DB/DT: double bottom AT LEVEL on {{ticker}}, limit {{plot("long_entry")}}, stop {{plot("long_stop")}}.')
+alertcondition(newS and sStatus == 2, "Double top AT LEVEL", 'Futures scalp DB/DT: double top AT LEVEL on {{ticker}}, limit {{plot("short_entry")}}, stop {{plot("short_stop")}}.')
+alertcondition(newL and lStatus == 3, "Double bottom ARMED", 'Futures scalp DB/DT: double bottom ARMED on {{ticker}}, limit {{plot("long_entry")}}.')
+alertcondition(newS and sStatus == 3, "Double top ARMED", 'Futures scalp DB/DT: double top ARMED on {{ticker}}, limit {{plot("short_entry")}}.')
+
+// ---------- Panel: last confirmed scan ----------
+rowText(string side, int st, float e, float s, float g1, float g2, float rk, float usd) =>
+    st == 0 ? "" : statusName(st) + "  " + side + "  Limit  entry " + fmtPx(e) + "  stop " + fmtPx(s) + "  targets " + fmtPx(g1) + (na(g2) ? "" : ", " + fmtPx(g2)) + "  risk " + fmtPx(rk) + "t $" + fmtPx(usd) + "\n"
+
+var string panelText = "No scan yet"
+if barstate.isconfirmed and (barstate.islastconfirmedhistory or barstate.isrealtime)
+    string body = rowText("long", lStatus, lEntry, lStop, lT1, lT2, lRisk, lUsd) + rowText("short", sStatus, sEntry, sStop, sT1, sT2, sRisk, sUsd)
+    panelText := "DB/DT " + root + "  bar " + str.format_time(time, "yyyy-MM-dd HH:mm", "UTC") + "Z\n" + (body == "" ? "no setup" : body + noteTxt)
+var table panel = table.new(position.top_right, 1, 1, bgcolor=color.new(color.black, 15))
+if barstate.islast
+    table.cell(panel, 0, 0, panelText, text_color=color.white, text_size=size.small, text_halign=text.align_left)

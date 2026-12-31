@@ -5,8 +5,11 @@
 # Values the engine recalibrates itself (T, lambda, grade thresholds, half lives, round-level switch) live in
 # data/personality/params_state.json with their own change log; the numbers here are the starting values.
 
-config_version: "pcfg-1.4.0"
+config_version: "pcfg-1.7.0"
 changelog:
+  - {version: "pcfg-1.7.0", date: "2026-11-09", change: "Market-made swing levels on structure msema-1 (levels.swing_level main replaces pivot_width 20); grids carry tick", reason: "Owner: one structure definition for every script (Work/dev/decisions/0004)"}
+  - {version: "pcfg-1.6.0", date: "2026-10-30", change: "Add silver, platinum and palladium; Kitco support context", reason: "Owner: technicals retain priority; fundamentals support positions and SL risk review only"}
+  - {version: "pcfg-1.5.0", date: "2026-10-19", change: "Add standalone NY VWAP ORB qualified and open scanner feeds", reason: "Owner: opening-range extension and first VWAP retest strategy with ATR exits; missing or stale feeds contribute no signals"}
   - {version: "pcfg-1.0.0", date: "2026-10-07", change: "Initial config from the framework doc", reason: "Owner: daily runs with monthly and quarterly personality updates; MT5 + TradingView, FRED for gaps; versioned YAML ledger; HTML + JSON/CSV; compare against multiple scanners; all recalibration automatic"}
   - {version: "pcfg-1.1.0", date: "2026-10-08", change: "Add crosses AUDCAD and CADJPY", reason: "Owner: profile the pairs in the 2026-10-07 tick exports (AUDCAD, CADJPY were the only ones missing)"}
   - {version: "pcfg-1.2.0", date: "2026-10-08", change: "paths.politics and paths.cycle_scorecard (ledger/ subfolder)", reason: "Owner: track elections, leaders, control shifts and policy regimes against personality; keep the 63 cycle inputs in their own file feeding the ledger"}
@@ -58,6 +61,9 @@ instruments:
   # the scoreboard, metals, energy, equities, the price of money. Spot or unadjusted prices for the map.
   DXY:    {kind: index,     grid: dxy,    label: "Dollar index", sources: [{tv: DXY, exchange: TVC}, {demo: DXY}]}
   XAUUSD: {kind: commodity, grid: gold,   cot: GOLD, label: "Gold spot", sources: [{mt5: XAUUSD}, {tv: XAUUSD, exchange: OANDA}, {demo: XAUUSD}]}
+  SILVER: {kind: commodity, grid: silver, label: "Silver futures reference", sources: [{tv: SI, exchange: COMEX, fut_contract: 1}]}
+  PLATINUM: {kind: commodity, grid: platinum, label: "Platinum futures reference", sources: [{tv: PL, exchange: NYMEX, fut_contract: 1}]}
+  PALLADIUM: {kind: commodity, grid: platinum, label: "Palladium futures reference; verify source", sources: [{tv: PA, exchange: NYMEX, fut_contract: 1}]}
   WTI:    {kind: commodity, grid: oil,    cot: WTI,  label: "WTI crude", sources: [{tv: WTICOUSD, exchange: OANDA}, {fred: DCOILWTICO}, {demo: WTI}]}
   COPPER: {kind: commodity, grid: copper, label: "Copper (USD/lb)", sources: [{tv: XCUUSD, exchange: OANDA}, {tv: HG, exchange: COMEX, fut_contract: 1}, {demo: COPPER}]}
   SPX:    {kind: index,     grid: spx,    cot: SPX,  label: "S&P 500", sources: [{tv: SPX, exchange: SP}, {fred: SP500}, {demo: SPX}]}
@@ -87,15 +93,17 @@ drivers_map: {fear: VIX}
 # Grid steps from the doc. w_min is the floor of the zone half width; the live half width is
 # max(w_min, 0.25 x ATR20). NDX, copper and DXY steps are my starting assumptions, not from the doc.
 grids:
-  fx:     {major: 0.0500, mid: 0.0250, w_min: 0.0010}
-  jpy:    {major: 5.00,   mid: 2.50,   w_min: 0.10}
-  gold:   {major: 100,    mid: 50,     w_min: 10}
-  oil:    {major: 10,     mid: 5,      w_min: 0.50}
-  spx:    {major: 500,    mid: 250,    w_min: 15}
-  ndx:    {major: 1000,   mid: 500,    w_min: 40}
-  copper: {major: 0.50,   mid: 0.25,   w_min: 0.02}
-  dxy:    {major: 5.0,    mid: 2.5,    w_min: 0.15}
-  yield:  {major: 0.50,   mid: 0.25,   w_min: 0.03}
+  fx:     {major: 0.0500, mid: 0.0250, w_min: 0.0010, tick: 0.00001}
+  jpy:    {major: 5.00,   mid: 2.50,   w_min: 0.10, tick: 0.001}
+  silver: {major: 5, mid: 2.5, w_min: 0.10, tick: 0.001} # provisional map grid; not SL distances
+  platinum: {major: 100, mid: 50, w_min: 5, tick: 0.01} # provisional map grid; not SL distances
+  gold:   {major: 100,    mid: 50,     w_min: 10, tick: 0.01}
+  oil:    {major: 10,     mid: 5,      w_min: 0.50, tick: 0.01}
+  spx:    {major: 500,    mid: 250,    w_min: 15, tick: 0.1}
+  ndx:    {major: 1000,   mid: 500,    w_min: 40, tick: 0.1}
+  copper: {major: 0.50,   mid: 0.25,   w_min: 0.02, tick: 0.0001}
+  dxy:    {major: 5.0,    mid: 2.5,    w_min: 0.15, tick: 0.001}
+  yield:  {major: 0.50,   mid: 0.25,   w_min: 0.03, tick: 0.001}
 
 levels:
   atr_multiplier: 0.25         # lambda in w = max(w_min, lambda ATR20)
@@ -104,7 +112,7 @@ levels:
   reaction_atr: 1.0
   break_closes: 2
   random_levels: 200
-  pivot_width: 20              # swing points for market-made levels
+  swing_level: main            # msema-1 swing points for market-made levels (main | internal); replaced pivot_width 20
   edge_z: 2.0
   strength_half_life_years: 4.0
   regime_min_touches: 10       # use the regime's own respect rate once a zone has this many touches in it
@@ -211,6 +219,16 @@ risk:
 # Add one entry per scanner. Adapters: scanner_json (scanner.py output), generic_csv or generic_json with
 # fields symbol, direction (long/short), status. symbol_map translates the scanner's names to these.
 scanners:
+  - name: ny-vwap-orb-qualified
+    path: output/vwap_orb_scan.json
+    adapter: generic_json
+    statuses: [qualified]
+    max_age_hours: 0.25
+  - name: ny-vwap-orb-open
+    path: output/vwap_orb_scan.json
+    adapter: generic_json
+    statuses: [open]
+    max_age_hours: 0.25
   - name: daily-scanner
     path: output/scan_*.json
     adapter: scanner_json

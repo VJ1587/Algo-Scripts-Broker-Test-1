@@ -5,26 +5,33 @@ hypotheses:
   subject: US10Y
   metric: corr:WTI
   expect: '>0'
-  text: 'Crown: Lower oil had been taking pressure off global yields and cushioning bond markets. (when: if the Iran deal progresses; geopolitical
-    crude bid; Iran headlines; war headlines; if crude stays elevated or another Iran headline hits; if front-month spreads widen again; since
-    late June; as war escalation continues)'
-  source: Crown Macro Letter, 34 mention(s), most repeated wording 2026-05-25 to 2026-08-26
+  text: 'Crown: Crude is keeping pressure on the long end. (when: if the Iran deal progresses; geopolitical crude bid; Iran headlines; war headlines;
+    if crude stays elevated or another Iran headline hits; if front-month spreads widen again; since late June; as war escalation continues)'
+  source: Crown Macro Letter, 35 mention(s), most repeated wording 2026-05-25 to 2026-11-16
 - id: H-CRN-DXY-XAUUSD-NEG
   subject: DXY
   metric: corr:XAUUSD
   expect: <0
-  text: 'Crown: The dollar won against gold. (when: after soft jobs print; with stocks, bonds and the dollar all under pressure; policy containment
+  text: 'Crown: Selling gold can mean moving back into dollar cash, another potential source of support for the dollar; no reason to bottom-pick
+    metals while the dollar remains strong. (when: after soft jobs print; with stocks, bonds and the dollar all under pressure; policy containment
     of long-end yields; Treasury buyback announcement day; front end spiking as markets take the Fed more seriously; after Warsh''s hawkish speech;
-    rising hike expectations and firm dollar; especially in higher-inflation environments)'
-  source: Crown Macro Letter, 25 mention(s), most repeated wording 2026-07-02 to 2026-10-05
+    rising hike expectations and firm dollar; especially in higher-inflation environments; liquidation into cash)'
+  source: Crown Macro Letter, 31 mention(s), most repeated wording 2026-07-02 to 2026-11-23
 - id: H-CRN-US10Y-XAUUSD-NEG
   subject: US10Y
   metric: corr:XAUUSD
   expect: <0
-  text: 'Crown: Gold down about 1.3% as yields slowly climb back; if yields keep creeping higher there can be near-term headwinds. (when: after
-    soft jobs print; safe-haven bid on stagnation fears and conflict; safe-haven demand on slower-growth concerns; curve steepening; Thursday
-    of last week; near term)'
-  source: Crown Macro Letter, 16 mention(s), most repeated wording 2026-07-02 to 2026-08-20
+  text: 'Crown: Gold could not hold the post-election bounce once yields moved against it. (when: after soft jobs print; safe-haven bid on stagnation
+    fears and conflict; safe-haven demand on slower-growth concerns; curve steepening; Thursday of last week; near term)'
+  source: Crown Macro Letter, 18 mention(s), most repeated wording 2026-07-02 to 2026-11-16
+- id: H-CRN-WTI-XAUUSD-NEG
+  subject: WTI
+  metric: corr:XAUUSD
+  expect: <0
+  text: 'Crown: Gold weakened again as crude and yields moved higher. (when: on a fresh Iran headline; while crude stays elevated near $80; on
+    Hormuz de-escalation headlines; when real-rate pressure dominates; crude spike with AI selling off; oil surge keeping inflation risk and hawkish
+    central banks alive; post-election, while crude stays strong)'
+  source: Crown Macro Letter, 9 mention(s), most repeated wording 2026-06-01 to 2026-11-16
 - id: H-CRN-SPX-XAUUSD-POS
   subject: SPX
   metric: corr:XAUUSD
@@ -32,6 +39,13 @@ hypotheses:
   text: 'Crown: Gold correlation to SPY remains elevated; precious metals trade in the same risk bucket rather than as a hedge. (when: 20-day
     window; current equity-beta regime for gold; after gold lost its 200-DMA)'
   source: Crown Macro Letter, 8 mention(s), most repeated wording 2026-05-11 to 2026-06-15
+- id: H-CRN-DXY-WTI-POS
+  subject: DXY
+  metric: corr:WTI
+  expect: '>0'
+  text: 'Crown: When crude stopped falling the dollar firmed; crude can cap the dollar''s post-sweep softness. (when: while Iran risk keeps oil
+    elevated and hike expectations alive; idiosyncratic oil shock; if oil falls and growth weakens; post-election)'
+  source: Crown Macro Letter, 5 mention(s), most repeated wording 2026-07-20 to 2026-11-09
 - id: H-CRN-NDX-US10Y-NEG
   subject: NDX
   metric: corr:US10Y
@@ -45,13 +59,6 @@ hypotheses:
   text: 'Crown: The rally is driven by lower oil, lower yields and geopolitical de-escalation hopes. (when: during the current oil shock; while
     crude is elevated; on de-escalation hopes)'
   source: Crown Macro Letter, 5 mention(s), most repeated wording 2026-04-06 to 2026-08-03
-- id: H-CRN-WTI-XAUUSD-NEG
-  subject: WTI
-  metric: corr:XAUUSD
-  expect: <0
-  text: 'Crown: Gold dropped hard as crude stayed elevated and real-rate pressure came back. (when: on a fresh Iran headline; while crude stays
-    elevated near $80; on Hormuz de-escalation headlines; when real-rate pressure dominates)'
-  source: Crown Macro Letter, 5 mention(s), most repeated wording 2026-06-01 to 2026-07-16
 - id: H-CRN-NDX-WTI-NEG
   subject: NDX
   metric: corr:WTI
@@ -66,6 +73,28 @@ hypotheses:
   text: 'Crown: If higher rates were a main equity risk, lower rates should theoretically be positive, yet indexes have not broken higher. (when:
     until earnings clear the picture; until weak data hits earnings)'
   source: Crown Macro Letter, 4 mention(s), most repeated wording 2026-07-21 to 2026-08-25
+- id: H-CRN-HYOAS-NDX-NEG
+  subject: HYOAS
+  metric: corr:NDX
+  expect: <0
+  text: 'Crown: Falling AI equity prices make financing harder for companies dependent on outside capital, potentially delaying projects and reducing
+    spending across the sector. (when: AI financing stress; AI equity unwind; AI funding stress)'
+  source: Crown Macro Letter, 3 mention(s), most repeated wording 2026-10-19 to 2026-11-23
+- id: H-CRN-NDX-US10Y-POS
+  subject: NDX
+  metric: corr:US10Y
+  expect: '>0'
+  text: 'Crown: As the AI buildout gets marked down, Treasuries rally; the market prices less future investment and less borrowing before the
+    Fed gets there. (when: when the market doubts AI growth; tech selloff, safe-haven bid; while the AI buildout and its financing needs are marked
+    down)'
+  source: Crown Macro Letter, 3 mention(s), most repeated wording 2026-10-12 to 2026-11-09
+- id: H-CRN-COPPER-NDX-POS
+  subject: COPPER
+  metric: corr:NDX
+  expect: '>0'
+  text: 'Crown: The AI unwind hit the industrial side, sending copper and silver lower; copper returned to the tariff-headline lows. (when: AI
+    unwind)'
+  source: Crown Macro Letter, 2 mention(s), most repeated wording 2026-06-02 to 2026-10-26
 - id: H-CRN-COPPER-SPX-POS
   subject: COPPER
   metric: corr:SPX
@@ -78,13 +107,19 @@ hypotheses:
   expect: '>0'
   text: 'Crown: Gold breaking out, so he does not want to be short copper in front of it. (when: on a gold breakout)'
   source: Crown Macro Letter, 4 mention(s), most repeated wording 2026-06-22 to 2026-08-05
-- id: H-CRN-DXY-WTI-POS
-  subject: DXY
-  metric: corr:WTI
+- id: H-CRN-HYOAS-US10Y-NEG
+  subject: HYOAS
+  metric: corr:US10Y
+  expect: <0
+  text: 'Crown: Capital moved back toward Treasuries as financing stress spread through equities and credit. (when: AI de-risking)'
+  source: Crown Macro Letter, 2 mention(s), most repeated wording 2026-10-19 to 2026-10-26
+- id: H-CRN-SPX-US10Y-POS
+  subject: SPX
+  metric: corr:US10Y
   expect: '>0'
-  text: 'Crown: Higher crude should support the dollar because energy is dollar-priced, interfering with de-dollarization trades. (when: while
-    Iran risk keeps oil elevated and hike expectations alive; idiosyncratic oil shock)'
-  source: Crown Macro Letter, 2 mention(s), most repeated wording 2026-07-20 to 2026-08-31
+  text: 'Crown: Capital moved swiftly into Treasuries as the equity selloff accelerated; the 10Y yield fell 23 bp on the week. (when: risk-off
+    day; equity selloff with a safety bid in bonds)'
+  source: Crown Macro Letter, 2 mention(s), most repeated wording 2026-06-23 to 2026-11-23
 - id: H-CRN-SPX-USDJPY-POS
   subject: SPX
   metric: corr:USDJPY
@@ -113,12 +148,6 @@ hypotheses:
   text: 'Crown: Higher oil-import costs pushed Japan into a current-account deficit, adding yen pressure. (when: while the Strait of Hormuz is
     disrupted)'
   source: Crown Macro Letter, 2 mention(s), most repeated wording 2026-03-27 to 2026-08-10
-- id: H-CRN-COPPER-NDX-POS
-  subject: COPPER
-  metric: corr:NDX
-  expect: '>0'
-  text: 'Crown: The real-economy trade is working alongside AI; this is not just a one-sector rally.'
-  source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-06-02 to 2026-06-02
 - id: H-CRN-COPPER-WTI-NEG
   subject: COPPER
   metric: corr:WTI
@@ -138,6 +167,12 @@ hypotheses:
   expect: '>0'
   text: 'Crown: Dollar near weakest since June as September hike expectations come lower.'
   source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-08-17 to 2026-08-17
+- id: H-CRN-DXY-US10Y-POS
+  subject: DXY
+  metric: corr:US10Y
+  expect: '>0'
+  text: 'Crown: Higher U.S. yields are keeping the dollar sticky; rate differentials still favor the dollar.'
+  source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-11-16 to 2026-11-16
 - id: H-CRN-EURUSD-US10Y-NEG
   subject: EURUSD
   metric: corr:US10Y
@@ -151,25 +186,26 @@ hypotheses:
   expect: '>0'
   text: 'Crown: Nasdaq infection: weaker Nasdaq gamma can drag SPX lower despite supportive SPX positioning. (when: if Nasdaq and top tech keep
     falling)'
-  source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-07-07 to 2026-07-07
+  source: Crown Macro Letter, 2 mention(s), most repeated wording 2026-07-07 to 2026-07-07
 - id: H-CRN-NDX-US02Y-NEG
   subject: NDX
   metric: corr:US02Y
   expect: <0
   text: 'Crown: The 2Y reached a 16-month high on rate-hike expectations, which added pressure to tech.'
   source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-06-22 to 2026-06-22
+- id: H-CRN-NDX-VIX-NEG
+  subject: NDX
+  metric: corr:VIX
+  expect: <0
+  text: 'Crown: Volatility compressed as the VIX gapped about 10% lower on Black Friday, which supported the move higher in equities. (when: Black
+    Friday open)'
+  source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-12-11 to 2026-12-11
 - id: H-CRN-SPX-US02Y-NEG
   subject: SPX
   metric: corr:US02Y
   expect: <0
   text: 'Crown: Soft payrolls sent 2Y yields lower while equity futures rallied. (when: soft payrolls lowering hike odds)'
   source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-07-02 to 2026-07-02
-- id: H-CRN-SPX-US10Y-POS
-  subject: SPX
-  metric: corr:US10Y
-  expect: '>0'
-  text: 'Crown: The bond market is acting more like a safe haven today, though not enough to reverse yesterday''s rate move. (when: risk-off day)'
-  source: Crown Macro Letter, 1 mention(s), most repeated wording 2026-06-23 to 2026-06-23
 - id: H-CRN-US02Y-XAUUSD-NEG
   subject: US02Y
   metric: corr:XAUUSD
@@ -1677,6 +1713,234 @@ events:
   confirmed: false
   evidence: unverified
   type: sovereign_credibility
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-10-07-01
+  date: '2026-10-07'
+  headline: $39B 10Y Treasury auction clears at 5.300%
+  source: 'Crown Macro Letter ''House of Mirrors: One footnote cracked AI'' (2026-10-12) https://redirect.crownmacro.com/p/house-of-mirrors-one-footnote-cracked-ai.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: sovereign_credibility
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-10-08-01
+  date: '2026-10-08'
+  headline: OpenAI annualized revenue reported $20B below earlier estimates
+  source: 'Crown Macro Letter ''House of Mirrors: One footnote cracked AI'' (2026-10-12) https://redirect.crownmacro.com/p/house-of-mirrors-one-footnote-cracked-ai.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-10-08-02
+  date: '2026-10-08'
+  headline: $22B 30Y Treasury auction clears at 5.618%
+  source: 'Crown Macro Letter ''House of Mirrors: One footnote cracked AI'' (2026-10-12) https://redirect.crownmacro.com/p/house-of-mirrors-one-footnote-cracked-ai.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: sovereign_credibility
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-10-08-03
+  date: '2026-10-08'
+  headline: Trump says the US will not attack Iran before the midterms
+  source: 'Crown Macro Letter ''House of Mirrors: One footnote cracked AI'' (2026-10-12) https://redirect.crownmacro.com/p/house-of-mirrors-one-footnote-cracked-ai.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: war_supply
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-10-16-01
+  date: '2026-10-16'
+  headline: WTI closes at $101.41, highest since mid-September
+  source: 'Crown Macro Letter ''Alpha shift: AI No Longer Leads'' (2026-10-19) https://redirect.crownmacro.com/p/alpha-shift-ai-no-longer-leads.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: war_supply
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-10-29-01
+  date: '2026-10-29'
+  headline: Crude falls roughly 3% intraday on diplomacy headlines and recovers the entire move
+  source: 'Crown Macro Letter ''Semiconductor Doomsday: What''s Next?'' (2026-11-02) https://crownmacro.beehiiv.com/p/semiconductor-doomsday.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: war_supply
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-10-30-01
+  date: '2026-10-30'
+  headline: 'Semiconductors crash: SOXX -8.2%, Intel -28.6% after earnings'
+  source: 'Crown Macro Letter ''Semiconductor Doomsday: What''s Next?'' (2026-11-02) https://crownmacro.beehiiv.com/p/semiconductor-doomsday.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-04-01
+  date: '2026-11-04'
+  headline: Crude falls roughly 8% on the election; WTI closes near $88.12
+  source: 'Crown Macro Letter ''Mind Eraser: The Midterm Reset'' (2026-11-09) https://crownmacro.beehiiv.com/p/mind-eraser-the-midterm-reset.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: war_supply
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-05-01
+  date: '2026-11-05'
+  headline: Nasdaq-100 falls 6.36%, worst single day since March 2020
+  source: 'Crown Macro Letter ''Mind Eraser: The Midterm Reset'' (2026-11-09) https://crownmacro.beehiiv.com/p/mind-eraser-the-midterm-reset.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-05-02
+  date: '2026-11-05'
+  headline: ICE BofA US high-yield OAS widens 16 bp in one session
+  source: 'Crown Macro Letter ''Mind Eraser: The Midterm Reset'' (2026-11-09) https://crownmacro.beehiiv.com/p/mind-eraser-the-midterm-reset.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-05-03
+  date: '2026-11-05'
+  headline: Fresh Middle East attacks
+  source: 'Crown Macro Letter ''Mind Eraser: The Midterm Reset'' (2026-11-09) https://crownmacro.beehiiv.com/p/mind-eraser-the-midterm-reset.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: war_supply
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-06-01
+  date: '2026-11-06'
+  headline: Nasdaq-100 down 4.91% on the week; SOXX about 10% from erasing its bull-market advance
+  source: 'Crown Macro Letter ''Mind Eraser: The Midterm Reset'' (2026-11-09) https://crownmacro.beehiiv.com/p/mind-eraser-the-midterm-reset.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-13-01
+  date: '2026-11-13'
+  headline: 10Y yield up 29 bp on the week to 5.15%
+  source: 'Crown Macro Letter ''Normalizing Chaos: The AI Comeback'' (2026-11-16) https://crownmacro.beehiiv.com/p/normalizing-chaos-the-ai-comeback.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: inflation_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-18-01
+  date: '2026-11-18'
+  headline: Copper falls roughly 5% to a seven-month low
+  source: Crown Macro Letter 'Anthropic's Black Swan' (2026-11-23) https://crownmacro.beehiiv.com/p/anthropic-black-swan. Confirm with a primary
+    source.
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-20-01
+  date: '2026-11-20'
+  headline: 'Friday liquidation: Nvidia -14.0%, Nasdaq Composite erases 2026 gains'
+  source: Crown Macro Letter 'Anthropic's Black Swan' (2026-11-23) https://crownmacro.beehiiv.com/p/anthropic-black-swan. Confirm with a primary
+    source.
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-20-02
+  date: '2026-11-20'
+  headline: 10Y Treasury yield down 23 bp on the week (Nov. 13 to 20)
+  source: Crown Macro Letter 'Anthropic's Black Swan' (2026-11-23) https://crownmacro.beehiiv.com/p/anthropic-black-swan. Confirm with a primary
+    source.
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-20-03
+  date: '2026-11-20'
+  headline: WTI -5.2% on the week to $83.98, Brent $92.57, third straight weekly loss
+  source: Crown Macro Letter 'Anthropic's Black Swan' (2026-11-23) https://crownmacro.beehiiv.com/p/anthropic-black-swan. Confirm with a primary
+    source.
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: war_supply
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-11-20-04
+  date: '2026-11-20'
+  headline: December US diesel crack -10.6% on the week to near $81
+  source: Crown Macro Letter 'Anthropic's Black Swan' (2026-11-23) https://crownmacro.beehiiv.com/p/anthropic-black-swan. Confirm with a primary
+    source.
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: war_supply
+  currency: USD
+  qualifying:
+    verdict: unanswered
+- id: CRN-2026-12-04-01
+  date: '2026-12-04'
+  headline: 'WSJ: OpenAI missed monthly internal revenue projections by nearly 20%'
+  source: 'Crown Macro Letter ''Case Study: Shorting AI''s Weakest Link'' (2026-12-18) https://crownmacro.beehiiv.com/p/case-study-shorting-ai-s-weakest-link-0d15.
+    Confirm with a primary source.'
+  tier: 3
+  confirmed: false
+  evidence: unverified
+  type: growth_scare
   currency: USD
   qualifying:
     verdict: unanswered

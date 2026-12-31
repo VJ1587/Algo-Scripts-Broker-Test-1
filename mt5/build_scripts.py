@@ -17,7 +17,7 @@ def build():
     common = (ROOT / "templates/common.mql").read_text()
     for template in sorted((ROOT / "templates/scalp").glob("*.mql")):
         name = "Futures_Scalp_" + template.stem
-        source = header(name) + common + profile_helpers() + futures_method(template) + scalp_start()
+        source = header(name, profiles()["source_config_version"]) + common + profile_helpers() + futures_method(template) + scalp_start()
         deliver(name, source, "futures scalp", manifest)
     daily = (ROOT / "templates/daily.mql").read_text()
     for name, asset, grade in [
@@ -29,17 +29,10 @@ def build():
         ("Daily_SP500_A", "spx", "A"),
         ("Daily_Oil_A", "oil", "A"),
     ]:
-        source = header(name) + common + daily.replace("@ASSET@", asset).replace("@GRADE@", grade)
+        # cfg-0.19.0 setup rules (invalidation, C4 Fib band, any-3 grading, R:R caution) on the cfg-0.13.0 plan
+        source = (header(name, scanner_version="cfg-0.19.0 setup rules on cfg-0.13.0 plan")
+                  + common + daily.replace("@ASSET@", asset).replace("@GRADE@", grade))
         deliver(name, source, "daily position", manifest)
-    scaling = ROOT.parent / "gold_es_scaling"
-    if (scaling / "Gold_ES_Scaling.mq5").exists():
-        for suffix in (".mq5", ".ex5"):
-            shutil.copy2(scaling / ("Gold_ES_Scaling" + suffix), ROOT / "Scripts" / ("Gold_ES_Scaling" + suffix))
-        shutil.copy2(scaling / "validation" / "Gold_ES_Scaling.log", ROOT / "validation" / "Gold_ES_Scaling.log")
-        manifest.append({"file":"Gold_ES_Scaling.mq5", "family":"gold ES scaling Python bridge",
-                         "strategy_id":"gold_es_scaling", "version":"2.8.0", "orders":False,
-                         "feed":"gold_es_scaling.tsv",
-                         "source_pine_sha256":hashlib.sha256((scaling / "source" / "gold_es_scaling_v2_8_0.pine").read_bytes()).hexdigest()})
     institutional = ROOT.parents[1] / "institutional_trading_system" / "mt5"
     bridge_manifest = institutional / "manifest.json"
     if bridge_manifest.exists():
@@ -72,25 +65,47 @@ def profiles():
     return json.loads((ROOT / "futures_profiles.json").read_text())
 
 
+# Rule columns passed to Resolved(): ES, NQ, CL, GC and copper (HG). scalp-cfg-0.3.0 OANDA CFDs reuse a
+# futures column: XTIUSD = CL, XAUUSD = GC, XCUUSD = HG. check_cfd_families() fails the build if the
+# source config ever gives a CFD a value of its own.
+RULE_COLUMNS = ("ES", "NQ", "CL", "GC", "HG")
+CFD_FAMILY = {"XTIUSD": "CL", "XAUUSD": "GC", "XCUUSD": "HG"}
+
+
+def check_cfd_families(settings):
+    for field, values in settings.items():
+        if isinstance(values, dict):
+            for cfd, fam in CFD_FAMILY.items():
+                if cfd in values and values[cfd] != values[fam]:
+                    raise RuntimeError(f"{field}: {cfd}={values[cfd]} differs from {fam}={values[fam]}; add a rule column")
+
+
+def rule_args(values):
+    return ",".join(str(values[p]) for p in RULE_COLUMNS)
+
+
 def profile_helpers():
     values=profiles()["products"]
-    tick_args=",".join(str(values[p]["tick"]) for p in ("ES","NQ","CL","GC"))
+    tick_args=",".join(str(values[p]["tick"]) for p in RULE_COLUMNS)
     return '''
-enum FuturesProduct { PRODUCT_SELECT=0, PRODUCT_ES_MES=1, PRODUCT_NQ_MNQ=2, PRODUCT_CL_MCL=3, PRODUCT_GC_MGC=4 };
+enum FuturesProduct { PRODUCT_SELECT=0, PRODUCT_ES_MES=1, PRODUCT_NQ_MNQ=2, PRODUCT_CL_MCL=3, PRODUCT_GC_MGC=4,
+                      PRODUCT_HG_MHG=5, PRODUCT_XTIUSD=6, PRODUCT_XAUUSD=7, PRODUCT_XCUUSD=8 };
 input FuturesProduct InpProduct=PRODUCT_SELECT; // REQUIRED: choose price-rule family for the attached symbol
 // Micro contracts share parent price-distance rules; P&L uses the broker lot specification.
-double Resolved(double override_value,double es,double nq,double cl,double gc)
+// OANDA CFDs use a futures rule family: XTIUSD = CL, XAUUSD = GC, XCUUSD = HG (scalp-cfg-0.3.0).
+double Resolved(double override_value,double es,double nq,double cl,double gc,double cu)
 {
    if(override_value<0) return 0; // negative disables an optional second target
    if(override_value>0) return override_value;
    if(InpProduct==PRODUCT_ES_MES) return es;
    if(InpProduct==PRODUCT_NQ_MNQ) return nq;
-   if(InpProduct==PRODUCT_CL_MCL) return cl;
+   if(InpProduct==PRODUCT_CL_MCL || InpProduct==PRODUCT_XTIUSD) return cl;
+   if(InpProduct==PRODUCT_HG_MHG || InpProduct==PRODUCT_XCUUSD) return cu;
    return gc;
 }
 bool InitializeProfile()
 {
-   if(InpProduct==PRODUCT_SELECT) { Print("Select InpProduct: ES/MES, NQ/MNQ, CL/MCL or GC/MGC before scanning"); return false; }
+   if(InpProduct==PRODUCT_SELECT) { Print("Select InpProduct: ES/MES, NQ/MNQ, CL/MCL, GC/MGC, HG/MHG, XTIUSD, XAUUSD or XCUUSD before scanning"); return false; }
    rule_tick=Resolved(InpRuleTick,@TICKS@);
    Print(STRATEGY," product=",EnumToString(InpProduct)," rule tick=",DoubleToString(rule_tick,5)," broker tick=",DoubleToString(broker_tick,5));
    return rule_tick>0;
@@ -101,6 +116,7 @@ bool InitializeProfile()
 def futures_method(template):
     key,mapping=METHODS[template.stem]
     settings=profiles()["methods"][key]
+    check_cfd_families(settings)
     mapping=dict(mapping)
     code=template.read_text()
     if key != "range_break":
@@ -114,7 +130,7 @@ def futures_method(template):
             code=code.replace("InpTargetTicks,0,", "InpTargetTicks,InpTarget2Ticks,")
     for name,field in mapping.items():
         values=settings[field] if isinstance(field,str) else field
-        expression="Resolved("+name+","+",".join(str(values[p]) for p in ("ES","NQ","CL","GC"))+")"
+        expression="Resolved("+name+","+rule_args(values)+")"
         lines=[]
         for line in code.splitlines():
             if re.match(r"input double "+name+r"=",line):
@@ -126,14 +142,18 @@ def futures_method(template):
     if template.stem=="ORB_Trend":
         code=code.replace("   if(extended<0)","   if(extended<0)")
         # ES source: extension must exceed both 40 ticks and two current M5 ATRs.
-        code=code.replace("if(distance>=Resolved(InpExtensionTicks,40,160,25,20)*rule_tick)",
-                          "if(distance>=MathMax(Resolved(InpExtensionTicks,40,160,25,20)*rule_tick, InpProduct==PRODUCT_ES_MES ? 2.0*f.a[f.k] : 0.0))")
+        ext="Resolved(InpExtensionTicks,"+rule_args(settings["trend_ext_ticks"])+")"
+        before=code
+        code=code.replace("if(distance>="+ext+"*rule_tick)",
+                          "if(distance>=MathMax("+ext+"*rule_tick, InpProduct==PRODUCT_ES_MES ? 2.0*f.a[f.k] : 0.0))")
+        if code==before:
+            raise RuntimeError("ORB_Trend: ES 2 ATR extension rule not applied")
     return code
 
 
-def header(name):
+def header(name, scalp_version="scalp-cfg-0.1.0", scanner_version="cfg-0.13.0"):
     return f'''// Generated by build_scripts.py. Edit templates, then rebuild.
-// Source: scanner cfg-0.13.0 / scalp-cfg-0.1.0. Signal-only; no order calls.
+// Source: scanner {scanner_version} / {scalp_version}. Signal-only; no order calls.
 #property strict
 #property script_show_inputs
 #property version "1.00"

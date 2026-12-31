@@ -159,6 +159,91 @@ def test_double_bottom_needs_prior_move():
     assert [s for s in fs.dbdt_trade(frame(c), ES, S["dbdt"], CFG) if s.side == fs.LONG] == []
 
 
+# ------------------------------------------------------------ structure msema-1 (scalp-cfg-0.4.0)
+import re  # noqa: E402
+
+import market_structure as ms  # noqa: E402
+
+
+def _random_frame(seed, n=300, tick=0.25):
+    r = np.random.default_rng(seed)
+    c = 6400 + np.cumsum(r.normal(0, 1.5, n))
+    c = np.round(c / tick) * tick
+    h = c + np.round(r.uniform(0, 2, n) / tick) * tick
+    l = c - np.round(r.uniform(0, 2, n) / tick) * tick
+    return frame(c, h, l)
+
+
+def test_structure_block_is_msema1_defaults():
+    assert ms.structure_cfg(CFG) == ms.DEFAULTS
+    assert S["dbdt"]["structure_level"] == "internal" and "pivot_width" not in S["dbdt"]
+
+
+def test_find_swings_equals_market_structure_on_random_series():
+    for seed in range(20):
+        f = _random_frame(seed)
+        for which in (fs.MAIN, fs.INTERNAL):
+            want = ms.find_swings(f.col("high"), f.col("low"), f.col("close"), ES.tick, ms.level(CFG, which))
+            assert fs.find_swings(f, ES, CFG, which) == want
+
+
+def _expected_first_tests(f, p, which):
+    """Reference: latest swing low / high of alternating_upto(market_structure swings, k) within lookback."""
+    k = f.last
+    seq = ms.alternating_upto(ms.find_swings(f.col("high"), f.col("low"), f.col("close"), ES.tick,
+                                             ms.level(CFG, which)), k)
+    out = {}
+    for side, kind in ((fs.LONG, "L"), (fs.SHORT, "H")):
+        last = [q for q in seq if q.kind == kind][-1:]
+        if last and last[0].k >= k - int(p["lookback_bars"]):
+            out[side] = last[0]
+    return out
+
+
+def test_dbdt_first_test_is_the_latest_msema1_swing_on_random_series():
+    hits = 0
+    for which in (fs.INTERNAL, fs.MAIN):
+        p = {**S["dbdt"], "structure_level": which, "min_move_ticks": {"ES": 0}, "min_bounce_atr": 0.0}
+        for seed in range(60):
+            f = _random_frame(seed)
+            exp = _expected_first_tests(f, p, which)
+            for s in fs.dbdt_trade(f, ES, p, CFG):
+                assert s.side in exp
+                assert s.entry == ES.rt(exp[s.side].price)
+                assert f"first test {f.df.index[exp[s.side].k]:%H:%M}Z" in s.note
+                hits += 1
+    assert hits > 20          # the comparison ran on real signals, not only on empty lists
+
+
+def test_mql5_and_pine_dbdt_structure_defaults_match_msema1():
+    """Text checks of the generated MQL5 script and the Pine file; not a runtime parity test."""
+    root = Path(__file__).resolve().parents[1]
+    mq5 = (root / "mt5" / "Scripts" / "Futures_Scalp_Double_Bottom_Top.mq5").read_text(encoding="utf-8")
+    pine = (root / "pine" / "futures_scalp" / "Futures_Scalp_Double_Bottom_Top.pine").read_text(encoding="utf-8")
+    assert "input int InpPivotWidth" not in mq5 and "pivotWidth" not in pine
+    assert "input StructLevel InpStructureLevel=STRUCT_LEVEL_INTERNAL;" in mq5
+    assert 'structLvl  = input.string(LV_INT,' in pine and "UNVERIFIED IN TRADINGVIEW" in pine
+    for lvl, mp, pp in (("internal", "Int", "i"), ("main", "Main", "m")):
+        d = ms.DEFAULTS[lvl]
+        for key, mname, pname in (("left_bars", "Left", "Left"), ("right_bars", "Right", "Right"),
+                                  ("atr_length", "ATRLen", "AtrLen"), ("fixed_ticks", "FixedTicks", "FixTicks")):
+            assert f"input int Inp{mp}{mname}={d[key]};" in mq5
+            assert re.search(rf"\b{pp}{pname}\s*= input\.int\({d[key]},", pine)
+        assert f"input double Inp{mp}ATRMult={d['atr_mult']};" in mq5
+        assert re.search(rf"\b{pp}AtrMult\s*= input\.float\({d['atr_mult']},", pine)
+        assert f"input StructMode Inp{mp}Mode=STRUCT_MAX_ATR_FIXED;" in mq5 and d["mode"] == "Max of ATR/Fixed"
+    assert re.search(rf"eqTolTicks = input\.int\({ms.DEFAULTS['equal_tolerance_ticks']},", pine)
+
+
+def test_bad_structure_level_is_rejected(tmp_path):
+    import yaml
+    cfg = {**CFG, "setups": {**S, "dbdt": {**S["dbdt"], "structure_level": "pivot2"}}}
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    with __import__("pytest").raises(ValueError):
+        fs.load_config(path)
+
+
 # ------------------------------------------------------------ ORB
 def _orb_frame(after):
     """Bars from 09:00 ET; the 09:30-09:45 range is 6500-6505, then `after` closes."""

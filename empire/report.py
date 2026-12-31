@@ -103,6 +103,8 @@ def render_daily(rep: dict) -> str:
         out.append('<p class="warn">Ledger edited since the last run: ' + e("; ".join(m["ledger_changed"][:12])) + "</p>")
     research=rep.get('research_context',{})
     if research:
+        from .precious_metals import context_html
+        out.append(context_html(research.get('precious_metals')))
         models = research.get('models', {})
         out.append('<h2>External model features</h2><p>Current funding, economic and participation inputs. Reference carry excludes broker swaps and costs.</p>')
         out.append(table(['Instrument','Available features','Unavailable','Funding gap (percentage points)','Volatility adjusted funding carry'],

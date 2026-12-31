@@ -119,6 +119,8 @@ import numpy as np
 import pandas as pd
 
 import dynamics as dyn
+import market_structure as mstruct
+import structure_read as sread
 import news as newsmod
 import trade_plan as tplan
 
@@ -127,7 +129,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("PyYAML is required: pip install pyyaml")
 
-SCANNER_CODE_VERSION = "0.13.1"
+SCANNER_CODE_VERSION = "0.18.1"   # 0.18.1: minimum stop distance 0.5 ATR in trade plans and the swing playbook (cfg-0.23.0); 0.18.0: Fibonacci Confluence Swing/Position section (fib_swing fcs-1 + kl_fib position pos-1.1, display only, cfg-0.22.0); 0.17.0: trade filter confidence column (cfg-0.21.0, Work/dev/shared/trade_filter, display only); 0.16.0: structure read sread-2 + IPT personality layer (ipt_profile.py, display only); 0.15.0: structure read sread-1 (structure_read.py, display only); 0.14.0: structure msema-1
 UTC = timezone.utc
 ET_TZ = ZoneInfo("America/New_York")
 LOG = logging.getLogger("scanner")
@@ -146,7 +148,7 @@ LONG, SHORT = "long", "short"
 class Instrument:
     symbol: str
     group: str                    # FX major | FX cross | CFD | Futures
-    asset: str                    # fx | gold | oil | spx   (sentiment column)
+    asset: str                    # fx | gold | oil | spx | ndx | copper   (sentiment column)
     tick: float
     grid_major: float
     grid_mid: float
@@ -173,14 +175,16 @@ class Instrument:
     @property
     def sentiment_legs(self) -> list[tuple[str, int]]:
         # [Add 7] FX is a contest between economies: base strength minus quote strength.
-        # [IMPL] XAUUSD and GC are treated like a pair against USD; oil and S&P stand alone.
+        # [IMPL] XAUUSD and GC are treated like a pair against USD; oil, copper and S&P stand alone.
         if self.asset == "fx":
             return [(self.base, +1), (self.quote, -1)]
         if self.asset == "gold":
             return [("GOLD", +1), ("USD", -1)]
         if self.asset == "oil":
             return [("OIL", +1)]
-        return [("SPX", +1)]
+        if self.asset == "copper":
+            return [("COPPER", +1)]
+        return [("SPX", +1)]      # spx and ndx (cfg-0.16.0: Nasdaq reads the same equity headlines)
 
 
 def load_config(path: Path) -> dict:
@@ -189,6 +193,7 @@ def load_config(path: Path) -> dict:
     for key in ("config_version", "addendum_version", "features", "grids", "fx", "cot", "sentiment"):
         if key not in cfg:
             raise ValueError(f"config missing '{key}'")
+    mstruct.level(cfg, MAIN), mstruct.level(cfg, INTERNAL)   # [STRUCT msema-1] fail fast on a bad structure block
     return cfg
 
 
@@ -366,7 +371,7 @@ class DemoSource(BarSource):
         if inst.symbol in self._cache:
             return self._cache[inst.symbol]
         rng = np.random.default_rng(zlib.crc32(f"{inst.symbol}:{self.seed}".encode()))
-        start_px = {"fx": 1.0 + rng.random(), "gold": 4000.0, "spx": 6500.0, "oil": 70.0, "dxy": 100.0}[inst.asset]
+        start_px = {"fx": 1.0 + rng.random(), "gold": 4000.0, "spx": 6500.0, "ndx": 23000.0, "oil": 70.0, "copper": 5.0, "dxy": 100.0}[inst.asset]
         if inst.asset == "fx" and "JPY" in (inst.base, inst.quote):
             start_px = 100 + 80 * rng.random()
         end = self.asof.floor("h")
@@ -492,7 +497,8 @@ class Mt5Client:
 
     def rates(self, symbol: str, tf: str, n: int) -> pd.DataFrame:
         m = self.mt5
-        tfc = {"M5": m.TIMEFRAME_M5, TF_1H: m.TIMEFRAME_H1, TF_2H: m.TIMEFRAME_H2, TF_4H: m.TIMEFRAME_H4, TF_D: m.TIMEFRAME_D1}[tf]
+        tfc = {"M1": m.TIMEFRAME_M1, "M5": m.TIMEFRAME_M5, "M15": m.TIMEFRAME_M15,
+               TF_1H: m.TIMEFRAME_H1, TF_2H: m.TIMEFRAME_H2, TF_4H: m.TIMEFRAME_H4, TF_D: m.TIMEFRAME_D1}[tf]
         m.symbol_select(symbol, True)
         r = m.copy_rates_from_pos(symbol, tfc, 0, int(n))
         if r is None or len(r) == 0:
@@ -544,7 +550,7 @@ class Mt5Client:
 
 
 class Mt5Source(BarSource):
-    """[OWNER cfg-0.5.0] Broker bars from the MetaTrader 5 terminal (currency pairs only)."""
+    """Broker bars from MT5 for currency pairs and available broker CFDs."""
     name = "mt5"
 
     def __init__(self, client: Mt5Client, cfg: dict):
@@ -560,14 +566,15 @@ class Mt5Source(BarSource):
 
 
 class RoutedSource(BarSource):
-    """[OWNER cfg-0.5.0] Currency pairs from MT5, everything else (CFDs, futures) from TradingView.
+    """Currency pairs and selected broker CFDs from MT5; others from TradingView.
     Before a pair's first MT5 fetch its Daily and 1H history depth is checked; a pair the broker cannot
     serve in full (fetch error or too few bars) comes entirely from TradingView, so one pair never mixes
     feeds. Its provider label says so."""
     name = "mt5 (FX) + tradingview"
 
-    def __init__(self, fx: BarSource, other: BarSource, min_bars: int = 250):
+    def __init__(self, fx: BarSource, other: BarSource, min_bars: int = 250, cfd_symbols=()):
         self.fx, self.other = fx, other
+        self.cfd_symbols = set(cfd_symbols)
         # Daily needs min_bars completed bars; 1H must rebuild min_bars 4H bars (4 per bar plus weekend gaps)
         self.need = {TF_D: min_bars + 5, TF_1H: int(min_bars * 4.5)}
         self.fallback: dict[str, str] = {}
@@ -588,7 +595,7 @@ class RoutedSource(BarSource):
             LOG.warning("%s: MT5 %s; using TradingView for this pair", inst.symbol, self.fallback[inst.symbol])
 
     def get(self, inst: Instrument, tf: str) -> pd.DataFrame:
-        if inst.asset != "fx":
+        if inst.asset != "fx" and inst.symbol not in self.cfd_symbols:
             return self.other.get(inst, tf)
         if inst.symbol not in self.fallback and not any(k[0] == inst.symbol for k in self._cache):
             self._preflight(inst)
@@ -599,7 +606,7 @@ class RoutedSource(BarSource):
         return self.fx.get(inst, tf)
 
     def provider(self, inst: Instrument) -> str:
-        if inst.asset != "fx":
+        if inst.asset != "fx" and inst.symbol not in self.cfd_symbols:
             return self.other.provider(inst)
         if inst.symbol in self.fallback:
             return f"{self.other.provider(inst)} (MT5 not used: {self.fallback[inst.symbol]})"
@@ -645,7 +652,8 @@ def dxy_bias_from(cfg: dict, dfd: Optional[pd.DataFrame], status: str, demo: boo
         dfd = dfd.iloc[-n_sc:]
     if len(dfd) < 60:
         return None, f"only {len(dfd)} Daily bars"
-    b = daily_bias(dfd, find_pivots(dfd, int(cfg["features"]["pivot_width"])))
+    tick = float(cfg.get("dxy", {}).get("tick", 0.001))   # [STRUCT msema-1] DXY quotes to 0.001
+    b = daily_bias(dfd, find_swings(dfd, cfg, tick, MAIN), struct_tol(cfg, tick))
     return b.bias, f"Daily bias {b.bias or 'neutral'}, close {dfd['close'].iloc[-1]:.2f} on {fmt_ts(dfd.index[-1])}"
 
 
@@ -653,6 +661,108 @@ def load_dxy(cfg: dict, src: BarSource, daily_cutoff: pd.Timestamp, demo: bool, 
     """DXY Daily bias for gold in one call (load_dxy_bars, then dxy_bias_from)."""
     dfd, status = load_dxy_bars(cfg, src, daily_cutoff, demo, source)
     return dxy_bias_from(cfg, dfd, status, demo, source)
+
+
+_H1_FOR_TRADE_FILTER: dict[str, pd.DataFrame] = {}
+
+
+def _trade_filter_api(cfg: dict):
+    """Import Work/dev/shared/trade_filter (numpy-only prediction). None when unavailable."""
+    tcfg = cfg.get("trade_filter") or {}
+    if not tcfg.get("enabled", False):
+        return None
+    shared = tcfg.get("path") or str(Path(__file__).resolve().parents[5] / "shared")
+    if shared not in sys.path:
+        sys.path.append(shared)
+    from trade_filter import api as tf_api, bars as tf_bars, instruments as tf_ins   # noqa: E402
+    return tf_api, tf_bars, tf_ins
+
+
+def trade_filter_display(rows: list["Row"], inst: Instrument, h1: Optional[pd.DataFrame], cfg: dict) -> None:
+    """[cfg-0.21.0] Scan confidence (SCF-1): calibrated P(TP1 / TP2 / TP3 before the stop) for every qualified or
+    developing row with an impulse, next to the training base rate. DISPLAY ONLY: it never changes C1-C6, grades,
+    sections, ranking, trade plans or the board, and never gates, sizes or filters a trade. Unless the model file
+    says the out-of-sample check passed, the text carries "model not validated". Any failure is caught and shown."""
+    try:
+        mods = _trade_filter_api(cfg)
+        if mods is None:
+            return
+        tf_api, tf_bars, tf_ins = mods
+        todo = [r for r in rows if r.section in ("qualified", "developing") and r.impulse and r.plan.get("stop_786") is not None]
+        if not todo:
+            return
+        model_path = (cfg.get("trade_filter") or {}).get("model") or tf_api.DEFAULT_MODEL
+        meta = tf_api.load_model(model_path)["meta"]
+        if inst.symbol not in meta["instruments"]:
+            for r in todo:
+                r.trade_filter = {"text": "conf n/a (instrument not in the training set)", "display_only": True}
+            return
+        if h1 is None or len(h1) < 24 * 300:
+            for r in todo:
+                r.trade_filter = {"text": "conf n/a (needs about 300 days of H1 bars)", "display_only": True}
+            return
+        base = h1[["open", "high", "low", "close"]].copy()
+        base.index = pd.DatetimeIndex(base.index).tz_convert("UTC") if base.index.tz is not None else pd.DatetimeIndex(base.index).tz_localize("UTC")
+        bs = tf_bars.BarSet(inst.symbol, base, None, base_minutes=60)
+        pc = None
+        for r in todo:
+            sgn = 1 if r.direction == LONG else -1
+            imp = r.impulse
+            setup = {"sym": inst.symbol, "scanner": "SC", "side": sgn, "t": pd.Timestamp(r.ref_time),
+                     "entry": float(r.ref_price), "stop": float(r.plan["stop_786"]) - sgn * tf_ins.stop_buffer(inst.symbol),
+                     "tp1": float(r.plan["tp1"]), "tp2": float(r.plan["tp2"]), "A": float(imp["A"]), "B": float(imp["B"]),
+                     "A_time": pd.Timestamp(imp["A_time"]), "B_time": pd.Timestamp(imp["B_time"])}
+            try:
+                if pc is None:
+                    from trade_filter.features import Precomputed
+                    pc = Precomputed(bs)
+                res = tf_api.predict_confidence(setup, bs, model_path, precomputed=pc)
+                res["text"] = tf_api.display_text(res)
+            except Exception as exc:  # noqa: BLE001  display only, never stops a scan
+                res = {"text": f"conf n/a ({exc})", "display_only": True}
+            r.trade_filter = res
+    except Exception as exc:  # noqa: BLE001  display only, never stops a scan
+        for r in rows:
+            if r.section in ("qualified", "developing"):
+                r.trade_filter = {"text": f"conf n/a ({exc})", "display_only": True}
+
+
+def fib_confluence_display(inst: Instrument, h1: Optional[pd.DataFrame], daily: Optional[pd.DataFrame], cal: dict,
+                           cfg: dict) -> dict:
+    """[OWNER cfg-0.22.0] Fibonacci Confluence Swing/Position Setup (owner playbook 2026-12-09, decision 0010).
+    Swing track fcs-1 (fib_swing/engine.py) on 1H / 2H / 4H legs and the position track (kl_fib/position.py) on
+    4H / Daily legs, from this scan's H1 bars (Daily bias from the scan's Daily bars for the swing track).
+    DISPLAY ONLY: never changes C1-C6, grades, sections, ranking or plans. Adds the playbook's news rule as a
+    warning (a high-impact event for the instrument's currencies within fib_confluence.news_hours). Any failure is
+    caught and shown."""
+    fc = cfg.get("fib_confluence") or {}
+    if not fc.get("enabled", False):
+        return {}
+    try:
+        if h1 is None or len(h1) < 24 * 30:
+            return {"error": "needs at least 30 days of H1 bars"}
+        from fib_swing import engine as fcs
+        from kl_fib import position as kpos
+        # the live pull is about 5,000 H1 bars; cap demo / CSV runs at the same scale (speed, like-for-like)
+        bars = h1[["open", "high", "low", "close"]].astype(float).iloc[-int(fc.get("max_h1_bars", 6000)):].copy()
+        bars.index = pd.DatetimeIndex(bars.index).tz_convert("UTC") if bars.index.tz is not None else pd.DatetimeIndex(bars.index).tz_localize("UTC")
+        key = tplan.width_key(inst.asset, inst.quote)
+        pip = pip_size(inst.symbol) if inst.asset == "fx" else (0.1 if inst.asset == "gold" else 10 * inst.tick)
+        hw = inst.psych_zone_hw if inst.psych_zone_hw is not None else 15 * pip
+        grid = {"major": inst.grid_major, "mid": inst.grid_mid, "hw": hw, "hw_mid": inst.psych_zone_hw_mid, "pip": pip,
+                "stop_buffer": float(cfg["trade_plan"]["stop_buffer"][key])}
+        swing = fcs.run(bars, inst.symbol, "utc", tuple(fc.get("swing_timeframes", ["2H", "1H", "4H"])),
+                        daily=daily[["open", "high", "low", "close"]] if daily is not None and len(daily) else None,
+                        grid=grid, cfg={"partial": float(fc.get("partial", 0.5)),
+                                                  "min_stop_atr": float(fc.get("min_stop_atr", 0.5))}, tick=inst.tick)
+        pos = kpos.run(bars, inst.symbol, "utc", inst.tick) if fc.get("position_track", True) else {"tracks": {}}
+        news = ""
+        if cal.get("event") and cal.get("hours") is not None and float(cal["hours"]) <= float(fc.get("news_hours", 24)):
+            news = f"{cal['currency']} {cal['event']} in {cal['hours']}h: playbook says never enter before major news"
+        return {"swing": swing, "position": pos, "news": news, "preferred": swing.get("preferred", False)}
+    except Exception as exc:  # noqa: BLE001  display only, never stops a scan
+        LOG.warning("%s: fib confluence section failed: %s", inst.symbol, exc)
+        return {"error": str(exc)}
 
 
 def load_instrument_bars(src: BarSource, inst: Instrument, cfg: dict, asof: pd.Timestamp,
@@ -663,6 +773,7 @@ def load_instrument_bars(src: BarSource, inst: Instrument, cfg: dict, asof: pd.T
     errs: list[str] = []
     if mode == "resample_1h":
         h1 = completed(src.get(inst, TF_1H), TF_1H, asof)
+        _H1_FOR_TRADE_FILTER[inst.symbol] = h1   # cfg-0.21.0: read by trade_filter_display only (display only)
         for tf in (TF_2H, TF_4H):
             r = resample_utc(h1, tf)
             r = r[(r.index + TF_DELTA[tf]) <= asof]
@@ -715,60 +826,32 @@ def atr(df: pd.DataFrame, n: int = 14) -> np.ndarray:
     return out
 
 
-@dataclass
-class Pivot:
-    k: int          # bar index of the pivot
-    kind: str       # "H" or "L"
-    price: float
-    confirm: int    # bar index at whose close the pivot becomes usable (k + width)
+# [STRUCT msema-1] Swing structure comes from market_structure.py (main and internal levels). Main swings
+# drive every structure reading (Daily bias, C1 4H / Daily / Weekly structure, C6 and the exit check, trade
+# plan swings); internal swings drive the swing patterns (C3 impulse, chart patterns, trend line).
+Pivot = mstruct.Pivot
+add_alternating = mstruct.add_alternating
+alternating_upto = mstruct.alternating_upto
+MAIN, INTERNAL = "main", "internal"
 
 
-def find_pivots(df: pd.DataFrame, width: int = 2) -> list[Pivot]:
-    """[v1.0 2] Strict swing highs/lows vs the two bars each side; ties fail; both-type bars are discarded."""
-    h, l = df["high"].values, df["low"].values
-    out: list[Pivot] = []
-    for k in range(width, len(h) - width):
-        nb = [k - j for j in range(1, width + 1)] + [k + j for j in range(1, width + 1)]
-        is_h = all(h[k] > h[j] for j in nb)
-        is_l = all(l[k] < l[j] for j in nb)
-        if is_h and is_l:
-            continue
-        if is_h:
-            out.append(Pivot(k, "H", float(h[k]), k + width))
-        elif is_l:
-            out.append(Pivot(k, "L", float(l[k]), k + width))
-    return out
+def find_swings(df: pd.DataFrame, cfg: dict, tick: float, which: str = MAIN) -> list[Pivot]:
+    """[STRUCT msema-1] Committed main or internal swings on df (see market_structure.find_swings)."""
+    if df is None or not len(df):
+        return []
+    return mstruct.find_swings(df["high"].values, df["low"].values, df["close"].values, tick,
+                               mstruct.level(cfg, which))
 
 
-def add_alternating(seq: list[Pivot], p: Pivot) -> None:
-    """[v1.0 2] Same type in a row keeps the more extreme one; equal prices keep the earlier."""
-    if seq and seq[-1].kind == p.kind:
-        last = seq[-1]
-        if (p.kind == "H" and p.price > last.price) or (p.kind == "L" and p.price < last.price):
-            seq[-1] = p
-        return
-    seq.append(p)
+def struct_tol(cfg: dict, tick: float) -> float:
+    """[STRUCT msema-1] Equal high / low tolerance in price."""
+    return mstruct.equal_tolerance(cfg, tick)
 
 
-def alternating_upto(pivots: list[Pivot], t: int) -> list[Pivot]:
-    seq: list[Pivot] = []
-    for p in pivots:
-        if p.confirm <= t:
-            add_alternating(seq, p)
-    return seq
-
-
-def structure(seq: list[Pivot]) -> Optional[str]:
-    """Latest two confirmed highs and lows both rising -> long; both falling -> short."""
-    hs = [p.price for p in seq if p.kind == "H"][-2:]
-    ls = [p.price for p in seq if p.kind == "L"][-2:]
-    if len(hs) < 2 or len(ls) < 2:
-        return None
-    if hs[1] > hs[0] and ls[1] > ls[0]:
-        return LONG
-    if hs[1] < hs[0] and ls[1] < ls[0]:
-        return SHORT
-    return None
+def structure(seq: list[Pivot], tol: float = 0.0) -> Optional[str]:
+    """[STRUCT msema-1] HH + HL -> long; LH + LL -> short; range, equal highs / lows or fewer than two highs
+    and two lows -> None."""
+    return {1: LONG, -1: SHORT}.get(mstruct.direction(seq, tol))
 
 
 @dataclass
@@ -779,8 +862,8 @@ class BiasState:
     since: Optional[str]
 
 
-def daily_bias(df: pd.DataFrame, pivots: list[Pivot]) -> BiasState:
-    """[v1.0 D01] Stateful Daily bias walk. Wicks never invalidate; only a close beyond the level."""
+def daily_bias(df: pd.DataFrame, pivots: list[Pivot], tol: float = 0.0) -> BiasState:
+    """[v1.0 D01] Stateful Daily bias walk on main swings. Wicks never invalidate; only a close beyond the level."""
     closes = df["close"].values
     by_confirm: dict[int, list[Pivot]] = {}
     for p in pivots:
@@ -807,7 +890,7 @@ def daily_bias(df: pd.DataFrame, pivots: list[Pivot]) -> BiasState:
         if bias is None:
             # [IMPL] A bias cannot initialize while the close already sits beyond its own invalidation
             # level; otherwise a reassessment right after invalidation would re-arm the broken bias.
-            s = structure(seq)
+            s = structure(seq, tol)
             if s == LONG and closes[t] >= lows[-1].price:
                 bias, inv, since = LONG, lows[-1].price, str(df.index[t])
             elif s == SHORT and closes[t] <= highs[-1].price:
@@ -840,10 +923,22 @@ class Impulse:
         return self.b_price - r * (self.b_price - self.a_price)
 
 
+def daily_close_beyond_fib(dfd: Optional[pd.DataFrame], b_time: pd.Timestamp, level: float, direction: str) -> bool:
+    """[OWNER cfg-0.19.0] True when a completed Daily bar that ended after the impulse's B bar opened CLOSED beyond
+    `level` against the trade (long: below, short: above). Wicks never count."""
+    if dfd is None or not len(dfd) or not np.isfinite(level):
+        return False
+    after = dfd.loc[dfd.index + TF_DELTA[TF_D] > b_time, "close"].values
+    return bool(len(after) and ((after < level).any() if direction == LONG else (after > level).any()))
+
+
 def select_impulse(df4: pd.DataFrame, pivots4: list[Pivot], atr4: np.ndarray, direction: str,
-                   fcfg: dict) -> tuple[Optional[Impulse], str]:
-    """[v1.0 I01] Latest qualifying 4H impulse whose B was confirmed within the last six completed bars."""
+                   fcfg: dict, dfd: Optional[pd.DataFrame] = None) -> tuple[Optional[Impulse], str]:
+    """[v1.0 I01] Latest qualifying 4H impulse. [OWNER cfg-0.18.0] max_age_4h_bars null = no age limit.
+    [OWNER cfg-0.19.0] invalidate_daily_close_fib (0.786): the setup is dead once a Daily candle CLOSES beyond the
+    78.6% retracement (not a wick); needs dfd. void_beyond_origin (4H close past A) is off by default since then."""
     icfg = fcfg["impulse"]
+    max_age = icfg.get("max_age_4h_bars")
     T = len(df4) - 1
     seq = alternating_upto(pivots4, T)
     closes = df4["close"].values
@@ -854,7 +949,7 @@ def select_impulse(df4: pd.DataFrame, pivots4: list[Pivot], atr4: np.ndarray, di
         A, B = seq[i - 1], seq[i]
         if A.kind != a_kind or B.kind != b_kind:
             continue
-        if B.confirm < T - (int(icfg["max_age_4h_bars"]) - 1):
+        if max_age is not None and B.confirm < T - (int(max_age) - 1):
             continue
         span = B.k - A.k
         if not (int(icfg["min_span_bars"]) <= span <= int(icfg["max_span_bars"])):
@@ -890,6 +985,11 @@ def select_impulse(df4: pd.DataFrame, pivots4: list[Pivot], atr4: np.ndarray, di
             if (direction == LONG and (after < A.price).any()) or (direction == SHORT and (after > A.price).any()):
                 reason = "price closed beyond impulse origin"
                 continue
+        inv = icfg.get("invalidate_daily_close_fib")
+        if inv is not None and daily_close_beyond_fib(dfd, df4.index[B.k], B.price - float(inv) * (B.price - A.price),
+                                                      direction):
+            reason = f"Daily close beyond the {float(inv) * 100:.1f}% retracement: setup invalid"
+            continue
         a_rec = atr4[min(B.confirm, T)]
         cand = Impulse(direction, A.price, B.price, str(df4.index[A.k]), str(df4.index[B.k]), B.confirm,
                        span, float(eff), float(a_b), float(a_rec), A.k, B.k)
@@ -968,11 +1068,11 @@ CONFLUENCES = {
                              "pips; JPY pairs every 5.00 and 2.50, +/-0.15; gold every 100 +/-10 and every 50 "
                              "mid +/-8; S&P every 100 and 50, +/-20; "
                              "oil every 5.00 and 2.50, +/-1.00."),
-    "c3": ("Fibonacci retracement", "Latest 2H close is within the ATR zone width of the 50% or 61.8% (golden, "
-                                    "primary) or 38.2% (valid, lower conviction) retracement of the most recent clean "
-                                    "4H impulse. Stacked: a 50% or 61.8% level inside the C2 zone."),
-    "c4": ("Reversal at the zone", "A reversal that started in the key level zone and closed on the Daily, 4H or 2H "
-                                   "chart: hammer, inverted hammer, shooting star, hanging man, engulfing, tweezer, "
+    "c3": ("Fibonacci zone", "Latest 2H close is inside the 38.2%-61.8% retracement zone (+/- the ATR width) of the "
+                             "most recent clean 4H impulse (cfg-0.20.0). At 50% or 61.8% = golden; Stacked: a 50% or "
+                             "61.8% level inside the C2 zone."),
+    "c4": ("Reversal at the zone", "A reversal that started in the key level zone or inside the Fib retracement "
+                                   "(38.2% to 78.6%) and closed on the Daily, 4H or 2H chart: hammer, inverted hammer, shooting star, hanging man, engulfing, tweezer, "
                                    "morning or evening star, reversal + marubozu, or a double top/bottom or head and "
                                    "shoulders closed beyond the neckline."),
     "c5": ("2H EMA momentum", "On the 2H chart the 8 EMA is above the 14 EMA for a long, below it for a short."),
@@ -991,7 +1091,7 @@ SETUP_RULES = (
                 "C1 + C3 are clean."),
     ("Minor pairs", "FX crosses: only a strong A setup with a closed C4 reversal candle counts. Do not rely on limit "
                     "orders alone; size smaller than on majors."),
-    ("S&P and oil", "SPX500, ES, WTI and CL: only an A setup counts; a B setup is listed as developing."),
+    ("S&P and oil", "SPX500, ES, NQ, WTI, CL, XCUUSD and HG: only an A setup counts; a B setup is listed as developing."),
     ("Gold", "B minimum is C1 + C2 + C3 (size very small); A adds a 50%/61.8% Fib stacked in the zone and a C4 close "
              "(morning star or bullish engulfing preferred). C1 is Weekly and Daily, no 4H. DXY falling is extra conviction for "
              "longs; check the Fed and safe-haven news."),
@@ -1002,11 +1102,19 @@ SETUP_RULES = (
                          "bullish: buys only; both bearish: sells only (high confidence). Weekly bullish, Daily "
                          "bearish: a retracement, wait for a Daily higher low and reversal, then buy (mirror for "
                          "sells). Against the Weekly: avoid. Weekly consolidating: no bias, don't force it."),
-    ("Structure break", "Gold, S&P and oil positions, checked every run: Daily intact but 4H broke = normal "
-                        "retracement, stay in and watch. Daily violated (a Daily close through the last higher low, "
-                        "or lower high for a short, or the Daily bias turning against the trade) = trade is done, "
-                        "get out; a Windows notification is sent."),
-    ("Developing", "Any 2 or more of C1-C6 that do not make a B setup. Watch only."),
+    ("Structure break", "Every open position (FX included), checked every run: Daily intact but 4H broke = normal "
+                        "retracement, stay in and watch. First Daily lower high (higher low for a short) = yellow flag, "
+                        "tighten the stop. Daily violated (a Daily close through the last higher low, or lower high "
+                        "for a short, or the Daily bias turning against the trade) or the entry confluences still "
+                        "standing below 3 = trade is done, get out. A Windows notification is sent."),
+    ("Invalidation", "A Daily CLOSE beyond the impulse's 78.6% kills the Fib setup; a wick does not. Same rule in KL-Fib."),
+    ("R:R", "1:3 minimum is a caution flag, not a block. Stop 78.6% / TP -27%: 38.2% entries pay about 1.6R, 50% about "
+            "2.7R, 61.8% about 5.3R before buffer and costs."),
+    ("Split entry", "One position split into limits at 38.2 / 50 / 61.8 (1:2:3), same stop and TP1. Each leg fills "
+                    "only while the setup is still valid."),
+    ("Any 3", "cfg-0.19.0: any 3 or more of C1-C6 in any combination qualify; the scanner screens and the owner decides. "
+              "The minor pair, S&P / oil and gold rules above are now cautions in the note, not blocks."),
+    ("Developing", "Exactly 2 of C1-C6. Watch only."),
 )
 GOLDEN_FIBS = (0.5, 0.618)
 
@@ -1114,10 +1222,11 @@ def _is_marubozu(o, h, l, c, t: int, a: float, direction: str, ccfg: dict) -> bo
 
 
 def candle_signal(df2: pd.DataFrame, atr2: np.ndarray, inst: Instrument, direction: str, ccfg: dict,
-                  zone_low: float, zone_high: float) -> str:
+                  zone_low: float, zone_high: float, fib_band: Optional[tuple[float, float]] = None) -> str:
     """[OWNER cfg-0.3.0, C4] Reversal pattern from the candlestick guide, closed on the latest completed bar,
-    counted only when the pattern traded inside the key level zone. Also counts a directional marubozu
-    that closes right after a zone reversal pattern (the guide's confirmation candle). '' if none."""
+    counted only when the pattern traded inside the key level zone or [OWNER cfg-0.19.0] inside the Fib
+    retracement band (fib_band = (low, high), 38.2% to 78.6% of the live impulse). Also counts a directional
+    marubozu that closes right after such a reversal pattern (the guide's confirmation candle). '' if none."""
     if len(df2) < 2:
         return ""
     o, h, l, c = (df2[x].values for x in ("open", "high", "low", "close"))
@@ -1125,12 +1234,17 @@ def candle_signal(df2: pd.DataFrame, atr2: np.ndarray, inst: Instrument, directi
     a = atr2[t]
     if not np.isfinite(a) or a <= 0:
         return ""
+    bands = [(zone_low, zone_high)] + ([fib_band] if fib_band else [])
+
+    def at_location(idx: range) -> bool:
+        return any(_touches_zone(h, l, idx, lo, hi) for lo, hi in bands)
+
     name, first = _pattern_at(o, h, l, c, t, a, direction, ccfg)
-    if name and _touches_zone(h, l, range(first, t + 1), zone_low, zone_high):
+    if name and at_location(range(first, t + 1)):
         return name
     if t >= 2 and _is_marubozu(o, h, l, c, t, a, direction, ccfg) and np.isfinite(atr2[t - 1]) and atr2[t - 1] > 0:
         prev, pfirst = _pattern_at(o, h, l, c, t - 1, atr2[t - 1], direction, ccfg)
-        if prev and _touches_zone(h, l, range(pfirst, t), zone_low, zone_high):
+        if prev and at_location(range(pfirst, t)):
             return f"{prev} + marubozu"
     return ""
 
@@ -1199,11 +1313,12 @@ def chart_pattern(df: pd.DataFrame, pivots: list[Pivot], direction: str, inst: I
 
 
 def structure_check(df_s: pd.DataFrame, pivots: list[Pivot], df_c: pd.DataFrame, direction: str,
-                    tf: str = "4H", close_tf: str = "2H") -> tuple[str, str]:
-    """Swing structure on df_s for a direction: ('intact' | 'broken' | 'none', text).
-    intact: the latest confirmed swing low is above the one before (long; for a short the latest swing high is
-    below the one before) and no df_c close has gone through it since that swing. Wicks never break it.
-    broken: a close went through it (structure compromised). none: no higher low (lower high) to hold."""
+                    tf: str = "4H", close_tf: str = "2H", tol: float = 0.0) -> tuple[str, str]:
+    """Main swing structure on df_s for a direction: ('intact' | 'broken' | 'none', text).
+    intact: the latest main swing low is a higher low (HL: above the one before by more than the equal
+    tolerance; for a short the latest swing high is a lower high, LH) and no df_c close has gone through it
+    since that swing. Wicks never break it. broken: a close went through it (structure compromised).
+    none: no higher low (lower high) to hold; an equal low / high (EL / EH) is not one."""
     seq = alternating_upto(pivots, len(df_s) - 1)
     kind, name = ("L", "higher low") if direction == LONG else ("H", "lower high")
     pts = [p for p in seq if p.kind == kind][-2:]
@@ -1213,19 +1328,21 @@ def structure_check(df_s: pd.DataFrame, pivots: list[Pivot], df_c: pd.DataFrame,
     closes = df_c.loc[df_c.index >= df_s.index[p1.k], "close"].values
     if len(closes) and ((closes.min() < p1.price) if direction == LONG else (closes.max() > p1.price)):
         return "broken", f"{close_tf} closed through the {tf} swing {_fmt(p1.price, 6)}: structure compromised"
-    if (p1.price <= p0.price) if direction == LONG else (p1.price >= p0.price):
+    if (p1.price <= p0.price + tol) if direction == LONG else (p1.price >= p0.price - tol):
         return "none", f"no {tf} {name}: {_fmt(p1.price, 6)} vs prior {_fmt(p0.price, 6)}"
     return "intact", f"{tf} {name} {_fmt(p1.price, 6)} holding (prior {_fmt(p0.price, 6)})"
 
 
-def structure_holding(df4: pd.DataFrame, pivots4: list[Pivot], df2: pd.DataFrame, direction: str) -> tuple[bool, str]:
+def structure_holding(df4: pd.DataFrame, pivots4: list[Pivot], df2: pd.DataFrame, direction: str,
+                      tol: float = 0.0) -> tuple[bool, str]:
     """[OWNER cfg-0.8.0, C6] 4H structure holding at entry (see structure_check), 2H closes."""
-    status, text = structure_check(df4, pivots4, df2, direction)
+    status, text = structure_check(df4, pivots4, df2, direction, tol=tol)
     return status == "intact", text
 
 
-# [OWNER cfg-0.10.0] Gold, S&P and oil read structure as Weekly bias + Daily confirmation
-WEEKLY_ASSETS = ("gold", "spx", "oil")
+# [OWNER cfg-0.10.0] Gold, S&P and oil read structure as Weekly bias + Daily confirmation; copper follows oil (cfg-0.15.0),
+# Nasdaq follows S&P (cfg-0.16.0)
+WEEKLY_ASSETS = ("gold", "spx", "ndx", "oil", "copper")
 
 
 def uses_weekly(inst: Instrument) -> bool:
@@ -1252,18 +1369,36 @@ def weekly_daily_read(weekly: Optional[str], daily: Optional[str], direction: st
     return False, f"Weekly {w[weekly]}, Daily neutral: wait for the Daily to confirm"
 
 
-def exit_check(daily_struct: str, daily_bias: str, h4_struct: str, direction: str) -> tuple[str, str]:
-    """[OWNER cfg-0.10.0] Open position health: ('exit' | 'watch' | 'hold' | 'ok', text).
-    Daily structure violated: the trade is done. 4H broke with the Daily intact: normal retracement, stay in."""
+def exit_check(daily_struct: str, daily_bias: str, h4_struct: str, direction: str, counter_swing: bool = False,
+               kept: Optional[int] = None) -> tuple[str, str]:
+    """[OWNER cfg-0.10.0, cfg-0.19.0] Open position health: ('exit' | 'tighten' | 'watch' | 'hold' | 'ok', text).
+    Daily structure violated (a lower low for a long): the trade is done. Entry confluences still standing below 3:
+    out. First Daily lower high (higher low for a short): yellow flag, tighten the stop. 4H broke with the Daily
+    intact: normal retracement, stay in."""
     against = daily_bias in (LONG, SHORT) and daily_bias != direction
     if daily_struct == "broken" or against:
         return "exit", "Daily structure violated: trade is done, get out"
+    if kept is not None and kept < 3:
+        return "exit", f"Entry confluences down to {kept}: below 3, get out"
+    if counter_swing:
+        swing = "lower high" if direction == LONG else "higher low"
+        return "tighten", f"Daily {swing} printed: yellow flag, tighten the stop (protect profit if up)"
     if daily_struct != "intact":
         swing = "higher low" if direction == LONG else "lower high"
         return "watch", f"No Daily {swing} to hold yet: watch"
     if h4_struct != "intact":
         return "hold", "4H broke, Daily intact: normal retracement, stay in and watch"
     return "ok", "Daily and 4H structure intact"
+
+
+def counter_swing(seq: list[Pivot], direction: str, tol: float = 0.0) -> bool:
+    """[OWNER cfg-0.19.0] Long: the latest swing high is a lower high (below the one before by more than tol).
+    Short: the latest swing low is a higher low. Swaggy's first warning, not an exit."""
+    kind = "H" if direction == LONG else "L"
+    pts = [p for p in seq if p.kind == kind][-2:]
+    if len(pts) < 2:
+        return False
+    return (pts[1].price < pts[0].price - tol) if direction == LONG else (pts[1].price > pts[0].price + tol)
 
 
 def weekly_from_daily(dfd: pd.DataFrame) -> pd.DataFrame:
@@ -1964,6 +2099,12 @@ class Row:
     flags: list = field(default_factory=list)
     reason: str = ""
     dynamics: dict = field(default_factory=dict)   # cfg-0.13.0: dyn_ fields, logged only (dynamics.py)
+    daily_close: Optional[float] = None   # cfg-0.19.0: latest completed Daily close (in-trade checks)
+    daily_close_utc: str = ""             # cfg-0.19.0: when that Daily bar ended (UTC)
+    daily_counter_swing: bool = False     # cfg-0.19.0: latest Daily main swing is a lower high (long) / higher low (short)
+    protect_level: Optional[float] = None  # cfg-0.19.0: last own-side structure swing (4H; Daily for Weekly assets)
+    structure_read: dict = field(default_factory=dict)  # code 0.15.0: owner structure read (display only)
+    trade_filter: dict = field(default_factory=dict)    # cfg-0.21.0: P(TP1/TP2/TP3 before SL), display only, never gates
 
 
 @dataclass
@@ -1974,64 +2115,59 @@ class InstrumentResult:
     provider: str
     last_bar: dict
     c2_reject: bool = False
+    fib_confluence: dict = field(default_factory=dict)   # cfg-0.22.0: fcs-1 swing + position tracks (display only)
 
 
 def grade_setup(r: "Row", kind: str = "major") -> tuple[str, str, str]:
-    """[OWNER cfg-0.8.0] Position Trading Confluence System. Returns (section, grade, note).
-    kind: 'major' (FX majors), 'minor' (FX crosses), 'a_only' (S&P, oil) or 'gold' (XAUUSD, GC).
-    A: C1 + C2 + C3 at 50/61.8 stacked in the C2 zone + one of C4/C5/C6.  B: C1 + (C2 or golden C3) + one of C4/C5/C6.
-    Minor pairs: only an A with a closed C4.  S&P and oil: only an A.  Gold: B = C1 + C2 + C3; A = B + golden stacked + C4.
-    [OWNER cfg-0.7.0] Developing: any 2 or more of C1-C6 that do not make a graded setup."""
+    """[OWNER cfg-0.19.0] Any 3 or more of C1-C6, in any combination, qualify: the scanner screens, the owner decides.
+    Grade is a quality label only: A = C1 + C2 + C3 at 50/61.8 stacked in the C2 zone + one of C4/C5/C6 (gold: + C4);
+    every other 3+ is B. The cfg-0.8.0 asset rules (minor pairs: A with a closed C4; S&P, oil, copper, Nasdaq: A only;
+    gold: B needs C1 + C2 + C3) are now cautions in the note, never blocks. Developing: exactly 2 checks.
+    kind: 'major' (FX majors), 'minor' (FX crosses), 'a_only' (S&P, oil...) or 'gold' (XAUUSD, GC)."""
     extra = r.c4 or r.c5 or r.c6
     n = r.technical
     if kind == "gold":
         a = r.c1 and r.c2 and r.c3_golden and r.stacked and r.c4
-        b = r.c1 and r.c2 and r.c3
     else:
         a = r.c1 and r.c2 and r.c3_golden and r.stacked and extra
-        b = r.c1 and (r.c2 or r.c3_golden) and extra
+    if n < 3:
+        return ("developing", "", _missing_for_b(r, kind)) if n >= 2 else ("not shown", "", "")
+    cautions = []
+    if not r.c1:
+        cautions.append("no Daily trend alignment (C1): static rule 1 says a clear Daily bias comes first")
+    if not (r.c2 or r.c3 or r.c4):
+        cautions.append("no location (no key level, Fib or candle): trend state only, risk of chasing")
+    elif not r.c4:
+        cautions.append("no reversal candle yet")
+    if kind == "minor" and not (a and r.c4):
+        cautions.append("minor pair: the earlier rule wanted a strong A with a closed C4; size smaller than a major")
+    if kind == "a_only" and not a:
+        cautions.append("S&P / oil / copper / Nasdaq: the earlier rule traded A setups only")
+    if kind == "gold" and not (r.c1 and r.c2 and r.c3):
+        cautions.append("gold: the earlier rule wanted C1 + C2 + C3 at minimum")
     size = f" {n} confluences: size up as more line up." if n >= 5 else ""
-    if kind == "minor":
-        if a and r.c4:
-            return "qualified", "A", "Minor pair, C4 closed. Size smaller than on a major; do not rely on a limit order alone." + size
-        why = ("A setup but wait for the C4 reversal candle to close (minor pair)" if a
-               else "minor pair: needs a strong A setup with a closed C4")
-        return ("developing" if n >= 2 else "not shown"), "", why
-    if kind == "a_only" and b and not a:
-        return "developing", "", "B setup, but S&P and oil trade A setups only: needs C2 + C3 at 50%/61.8% stacked"
     if a:
-        if kind == "gold":
-            return "qualified", "A", "Gold A setup. Check DXY, the Fed and safe-haven news before entry." + size
-        return "qualified", "A", ("Full size. Limit order inside the zone at the Fib level; no need to wait for C4 "
-                                  "when C1 + C2 + C3 stack." + size)
-    if b:
-        if kind == "gold":
-            return "qualified", "B", "Gold with 3 confluences: size very small."
-        return "qualified", "B", ("Smaller size. Limit order valid if C1 + C3 are clean; otherwise wait for C4." + size)
-    if n >= 2:
-        return "developing", "", _missing_for_b(r, kind)
-    return "not shown", "", ""
+        base = ("Gold A setup. Check DXY, the Fed and safe-haven news before entry." if kind == "gold" else
+                "Full size. Limit order inside the zone at the Fib level; no need to wait for C4 when C1 + C2 + C3 stack.")
+    elif kind == "gold":
+        base = "Gold with 3+ confluences: size very small."
+    else:
+        base = "Smaller size. Limit order valid if C1 + C3 are clean; otherwise wait for C4."
+    note = base + size + ("" if not cautions else " Caution: " + "; ".join(cautions) + ".")
+    return "qualified", ("A" if a else "B"), note
 
 
 def _missing_for_b(r: "Row", kind: str) -> str:
-    need = []
-    if not r.c1:
-        need.append("C1 trend alignment")
-    if kind == "gold":
-        need += [x for x, ok in (("C2 key level zone", r.c2), ("C3 Fib", r.c3)) if not ok]
-    else:
-        if not (r.c2 or r.c3_golden):
-            need.append("C2 zone or C3 at 50%/61.8%")
-        if not (r.c4 or r.c5 or r.c6):
-            need.append("one of C4, C5, C6")
-    return "B setup needs " + ", ".join(need) if need else ""
+    """[OWNER cfg-0.19.0] Two checks met: any one more qualifies. Lists the ones still open."""
+    missing = [f"C{i} {CONFLUENCES[f'c{i}'][0]}" for i in range(1, 7) if not getattr(r, f"c{i}")]
+    return "needs 1 more of: " + ", ".join(missing) if missing else ""
 
 
 def setup_kind(inst: Instrument) -> str:
     if inst.asset == "gold":
         return "gold"
-    if inst.asset in ("spx", "oil"):
-        return "a_only"   # [OWNER cfg-0.8.0] S&P and oil trade A setups only
+    if inst.asset in ("spx", "ndx", "oil", "copper"):
+        return "a_only"   # [OWNER cfg-0.8.0] S&P and oil trade A setups only; copper follows oil [IMPL cfg-0.15.0]; Nasdaq follows S&P [IMPL cfg-0.16.0]
     return "minor" if inst.group == "FX cross" else "major"
 
 
@@ -2047,10 +2183,13 @@ def fib_plan(imp_dict: Optional[dict], f: dict) -> dict:
     return out
 
 
-def trade_plan_for(r: "Row", inst: Instrument, tcfg: dict, swing_seq: list[Pivot], swing_tf: str) -> dict:
-    """[OWNER cfg-0.14.0] Entry range, stop, TP1 and R:R grade for one setup. See trade_plan.py."""
+def trade_plan_for(r: "Row", inst: Instrument, tcfg: dict, swing_seq: list[Pivot], swing_tf: str,
+                   atr_val: float = float("nan")) -> dict:
+    """[OWNER cfg-0.14.0] Entry range, stop, TP1 and R:R grade for one setup. See trade_plan.py.
+    atr_val: ATR of swing_tf; [OWNER cfg-0.23.0] stops closer than min_stop_atr x ATR are skipped."""
     key = tplan.width_key(inst.asset, inst.quote)
     width, buffer = float(tcfg["entry_width"][key]), float(tcfg["stop_buffer"][key])
+    min_risk = float(tcfg.get("min_stop_atr", 0.0)) * atr_val if np.isfinite(atr_val) else 0.0
     sgn = 1 if r.direction == LONG else -1
     best = r.ref_price - sgn * width
     own, opp = ("L", "H") if r.direction == LONG else ("H", "L")
@@ -2063,8 +2202,15 @@ def trade_plan_for(r: "Row", inst: Instrument, tcfg: dict, swing_seq: list[Pivot
                ("key level", tplan.next_grid_level(r.ref_price, r.direction, inst.grid_mid))]
     ttype = tplan.scanner_trade_type(r.direction, r.c1, r.daily_bias)
     plan = tplan.build(r.direction, r.ref_price, width, buffer, stops, targets,
-                       tp_rule="first" if ttype == tplan.TREND_PULLBACK else "nearest")
+                       tp_rule="first" if ttype == tplan.TREND_PULLBACK else "nearest", min_risk=min_risk)
     plan["trade_type"] = ttype
+    # [OWNER cfg-0.19.0] split entry at 38.2 / 50 / 61.8 on trend pullbacks with an impulse
+    if r.impulse and ttype == tplan.TREND_PULLBACK and r.plan.get("stop_786") is not None:
+        sc_cfg = tcfg.get("scale_in", {})
+        plan["scale_in"] = tplan.ladder(r.direction, r.impulse["A"], r.impulse["B"],
+                                        r.plan["stop_786"] - sgn * buffer, r.plan.get("tp1"), r.ref_price,
+                                        tuple(sc_cfg.get("levels", (0.382, 0.5, 0.618))),
+                                        tuple(sc_cfg.get("weights", (1, 2, 3))), min_risk=min_risk)
     return plan
 
 
@@ -2073,30 +2219,39 @@ def score_instrument(inst: Instrument, bars: dict[str, pd.DataFrame], cfg: dict,
     """dxy: DXY Daily bias ('long', 'short' or None when unavailable), used for gold only."""
     f = cfg["features"]
     dfd, df4, df2 = bars[TF_D], bars[TF_4H], bars[TF_2H]
-    w = int(f["pivot_width"])
-    piv_d, piv_4 = find_pivots(dfd, w), find_pivots(df4, w)
+    # [STRUCT msema-1] main swings: structure readings; internal swings (ipiv_*): impulse, patterns, trend line
+    tick, tol = inst.tick, struct_tol(cfg, inst.tick)
+    piv_d, piv_4 = find_swings(dfd, cfg, tick, MAIN), find_swings(df4, cfg, tick, MAIN)
+    ipiv_d, ipiv_4 = find_swings(dfd, cfg, tick, INTERNAL), find_swings(df4, cfg, tick, INTERNAL)
     skind = setup_kind(inst)
     s_wk = None
     weekly_read = uses_weekly(inst)
     if weekly_read:   # [OWNER cfg-0.10.0] gold, S&P and oil: Weekly = bias, Daily = confirmation
         wk = weekly_from_daily(dfd)
-        s_wk = structure(alternating_upto(find_pivots(wk, w), len(wk) - 1)) if len(wk) else None
+        s_wk = structure(alternating_upto(find_swings(wk, cfg, tick, MAIN), len(wk) - 1), tol) if len(wk) else None
     atr4 = atr(df4, int(f["atr_period"]))
     atr2 = atr(df2, int(f["atr_period"]))
     atrd = atr(dfd, int(f["atr_period"]))
     c2h = df2["close"].values
     e_fast, e_slow = (ema(c2h, int(n)) for n in f["ema_2h"])
     ed20, ed50 = (ema(dfd["close"].values, int(n)) for n in f["ema_daily"])
-    bias = daily_bias(dfd, piv_d)
-    s4 = structure(alternating_upto(piv_4, len(df4) - 1))
-    sd_struct = structure(alternating_upto(piv_d, len(dfd) - 1))
+    bias = daily_bias(dfd, piv_d, tol)
+    s4 = structure(alternating_upto(piv_4, len(df4) - 1), tol)
+    sd_struct = structure(alternating_upto(piv_d, len(dfd) - 1), tol)
     P = float(c2h[-1])
     # [OWNER cfg-0.14.0] trade plan swings: Daily for gold, S&P and oil (their C6 is Daily), 4H otherwise
     swing_tf = TF_D if weekly_read else TF_4H
     swing_seq = (alternating_upto(piv_d, len(dfd) - 1) if weekly_read else alternating_upto(piv_4, len(df4) - 1))
+    # [OWNER code 0.15.0, sread-1] structure read (BOS, reject/respect, overall structure): display only, never scored
+    try:
+        s_read = sread.read_instrument(inst.symbol, {"W": weekly_from_daily(dfd), "D": dfd, "4H": df4}, tick, cfg,
+                                        bar_delta={"W": pd.Timedelta(days=7), "D": TF_DELTA[TF_D], "4H": TF_DELTA[TF_4H]})
+    except Exception as exc:  # noqa: BLE001  the read must never stop a scan
+        s_read = {"version": sread.READ_VERSION, "error": str(exc)}
     rows = []
     for direction in (LONG, SHORT):
         r = Row(inst.symbol, inst.group, direction)
+        r.structure_read = s_read
         r.ref_price, r.ref_time = P, str(df2.index[-1] + TF_DELTA[TF_2H])
         r.daily_bias, r.bias_invalidation = bias.bias or "neutral", bias.invalidation
         r.structure_4h = s4 or "mixed"
@@ -2113,7 +2268,7 @@ def score_instrument(inst: Instrument, bars: dict[str, pd.DataFrame], cfg: dict,
                      + ("extra conviction" if (dxy == SHORT) == (direction == LONG) else "against this trade")
                      if dxy in (LONG, SHORT) else "DXY Daily bias neutral")
         # Impulse [v1.0 I01]
-        imp, note = select_impulse(df4, piv_4, atr4, direction, f)
+        imp, note = select_impulse(df4, ipiv_4, atr4, direction, f, dfd)
         r.impulse_note = note
         hw_atr = imp.atr_at_recognition if imp else atr4[-1]
         hw = zone_half_width(inst, hw_atr, f)   # fib (C3) and trend line (C6) tolerance
@@ -2142,6 +2297,15 @@ def score_instrument(inst: Instrument, bars: dict[str, pd.DataFrame], cfg: dict,
             hits = [(float(x), fv) for x, fv in zip(f["fib_levels"], fibs) if abs(P - fv) <= hw]
             r.c3 = bool(hits)
             r.c3_levels = " ".join(f"{x * 100:.1f}" for x, _ in hits)
+            # [OWNER cfg-0.20.0] C3 is the Fib ZONE: any 2H close inside the c3_zone retracement band (default
+            # 38.2-61.8, +/- the ATR width) counts, not only a close at a level line. c3_golden/stacked stay level-based.
+            zr = f.get("c3_zone")
+            if zr and not r.c3:
+                z1, z2 = imp.fib(float(min(zr))), imp.fib(float(max(zr)))
+                if min(z1, z2) - hw <= P <= max(z1, z2) + hw:
+                    rng_ = imp.b_price - imp.a_price
+                    r.c3 = True
+                    r.c3_levels = f"zone {((imp.b_price - P) / rng_ * 100) if rng_ else 0:.1f}"
             # [OWNER cfg-0.8.0] 50/61.8 are the golden levels; stacked = such a level inside the C2 zone
             golden = [fv for x, fv in hits if any(abs(x - g) < 1e-9 for g in GOLDEN_FIBS)]
             r.c3_golden = bool(golden)
@@ -2152,10 +2316,15 @@ def score_instrument(inst: Instrument, bars: dict[str, pd.DataFrame], cfg: dict,
         # C4 candle, C5 EMA, C6 trend line
         # [OWNER cfg-0.4.0] C4: reversal that started at the zone and closed on 2H or higher; Daily beats 4H beats 2H
         cp = f["chart_patterns"]
-        for tf, df_tf, atr_tf, piv_tf, tf_rank in ((TF_D, dfd, atrd, piv_d, 3), (TF_4H, df4, atr4, piv_4, 2),
+        # [OWNER cfg-0.19.0] a candle counts at the key level zone OR at the Fib retracement (38.2% to 78.6%)
+        fib_band = None
+        if imp:
+            lo_hi = sorted((imp.fib(0.382), imp.fib(0.786)))
+            fib_band = (lo_hi[0] - hw, lo_hi[1] + hw)
+        for tf, df_tf, atr_tf, piv_tf, tf_rank in ((TF_D, dfd, atrd, ipiv_d, 3), (TF_4H, df4, atr4, ipiv_4, 2),
                                                   (TF_2H, df2, atr2, None, 1)):
             name = chart_pattern(df_tf, piv_tf, direction, inst, zhw, cp, tf) if tf in cp["timeframes"] else ""
-            name = name or candle_signal(df_tf, atr_tf, inst, direction, f["candle"], r.zone_low, r.zone_high)
+            name = name or candle_signal(df_tf, atr_tf, inst, direction, f["candle"], r.zone_low, r.zone_high, fib_band)
             if name:
                 r.candle, r.c4_tf, r.c4_tf_rank = f"{tf} {name}", tf, tf_rank
                 break
@@ -2164,11 +2333,17 @@ def score_instrument(inst: Instrument, bars: dict[str, pd.DataFrame], cfg: dict,
             # bool(): numpy bools were saved to the scan JSON as the text "True"/"False"
             r.c5 = bool(e_fast[-1] > e_slow[-1] if direction == LONG else e_fast[-1] < e_slow[-1])
         # [OWNER cfg-0.8.0] C6 = 4H market structure holding; the trend line is kept as information only
-        r.h4_struct, h4_txt = structure_check(df4, piv_4, df2, direction)
-        r.daily_struct, d_txt = structure_check(dfd, piv_d, dfd, direction, "Daily", "Daily")
+        r.h4_struct, h4_txt = structure_check(df4, piv_4, df2, direction, tol=tol)
+        r.daily_struct, d_txt = structure_check(dfd, piv_d, dfd, direction, "Daily", "Daily", tol)
         # [OWNER cfg-0.10.0] gold, S&P and oil: C6 = Daily structure (a 4H break inside it is a retracement)
         r.c6, r.trendline = ((r.daily_struct == "intact", d_txt) if weekly_read else (r.h4_struct == "intact", h4_txt))
-        tl_ok, tl_txt = trendline_signal(df4, piv_4, df2, direction, hw)
+        # [OWNER cfg-0.19.0] in-trade inputs: latest Daily close, Daily counter swing, last own-side swing
+        r.daily_close = float(dfd["close"].values[-1]) if len(dfd) else None
+        r.daily_close_utc = str(dfd.index[-1] + TF_DELTA[TF_D]) if len(dfd) else ""
+        r.daily_counter_swing = counter_swing(alternating_upto(piv_d, len(dfd) - 1), direction, tol)
+        own = [q for q in swing_seq if q.kind == ("L" if direction == LONG else "H")]
+        r.protect_level = float(own[-1].price) if own else None
+        tl_ok, tl_txt = trendline_signal(df4, ipiv_4, df2, direction, hw)
         if tl_ok:
             r.flags.append(f"trend line: {tl_txt}")
         r.c1, r.c2, r.c3, r.c6 = bool(r.c1), bool(r.c2), bool(r.c3), bool(r.c6)
@@ -2190,7 +2365,10 @@ def score_instrument(inst: Instrument, bars: dict[str, pd.DataFrame], cfg: dict,
         # Section and grade [OWNER cfg-0.8.0]
         r.section, r.grade, r.grade_note = grade_setup(r, skind)
         if r.section in ("qualified", "developing"):
-            r.trade_plan = trade_plan_for(r, inst, cfg["trade_plan"], swing_seq, swing_tf)
+            r.trade_plan = trade_plan_for(r, inst, cfg["trade_plan"], swing_seq, swing_tf,
+                                          float((atrd if weekly_read else atr4)[-1]))
+            if r.trade_plan.get("rr_caution"):
+                r.flags.append(f"caution: R:R {r.trade_plan['rr']} below 1:3")
         if skind == "gold" and r.dxy and r.section != "not shown":
             r.grade_note = (r.grade_note.rstrip(".") + ". " if r.grade_note else "") + r.dxy + "."
         # v1.0 short experiment flag for gold and S&P [Add 3]
@@ -2306,6 +2484,120 @@ def _plan_html(r: "Row") -> str:
 RR_ORDER = {"A": 0, "B": 1, "C": 2, tplan.FAIL: 3, "": 4}
 
 
+_FCS_ACTIVE = {1, 2, 3}   # in the zone, LIVE, LIVE after TP1
+
+
+def render_fib_confluence(items: list[dict]) -> str:
+    """[OWNER cfg-0.22.0] Fibonacci Confluence Swing/Position section. Shows a track when it signalled on the
+    latest bar, holds an open trade, or sits in the fib zone with the Daily bias still behind it. Display only."""
+    e = html.escape
+    rows = []
+    for it in items:
+        if it.get("error"):
+            continue
+        for track, block in (("swing", it.get("swing") or {}), ("position", it.get("position") or {})):
+            for tf, tr in (block.get("tracks") or {}).items():
+                v = tr.get("latest") or {}
+                if "side" not in v:
+                    continue
+                live_bias = v.get("daily_bias") == (1 if v["side"] == "long" else -1)
+                opens = tr.get("open_trades") or []
+                if not opens and not (live_bias and v.get("state") in _FCS_ACTIVE):
+                    continue
+                new = bool(v.get("new_signal"))
+                rows.append((it, track, tf, v, tr, new))
+    rows.sort(key=lambda x: (not x[0].get("preferred"), not x[5], x[0]["symbol"], x[1], x[2]))
+    out = ("<h2>Fibonacci Confluence Swing/Position setups (display only)</h2><p class='muted'>"
+           "Playbook fcs-1: Daily bias, a swing-to-swing leg on the 1H/2H/4H, a pullback to the 50% or deeper, any 3 of "
+           "fib / key level / candle / MA bounce / structure break, entry on the bar close, stop below the 61.8, TP1 the "
+           "nearer of -27% and the next major level (partial, then breakeven), TP2 -61.8%, exit on a lower high (higher "
+           "low for shorts). Position track pos-1.1: the same on 4H/Daily legs from the 38.2, stop beyond the 78.6. "
+           "Both: invalidated only by structure (a close beyond the leg's origin). Research signals, not a validated "
+           "edge. &#9733; = preferred pair (EURUSD, GBPUSD, XAUUSD, GBPAUD, AUDUSD).</p>")
+    if not rows:
+        return out + "<p class='muted'>No track is in the zone, signalling or holding a trade.</p>"
+    out += ("<div class='wrap'><table><tr><th>Instrument</th><th>Track</th><th>Dir</th><th>State</th><th>Leg A &rarr; B</th>"
+            "<th>Zone / stop</th><th>Signal: entry / TP1 / TP2 / R</th><th>Confluences</th><th>Session / news</th></tr>")
+    for it, track, tf, v, tr, new in rows:
+        L = v["levels"]
+        sig = v.get("signal") or {}
+        zone = (f"50 {_fmt(L['50'], 6)} / 61.8 {_fmt(L['61.8'], 6)}" if track == "swing" else
+                f"38.2 {_fmt(L['38.2'], 6)} / 61.8 {_fmt(L['61.8'], 6)}") + f"<br><span class='muted'>stop {_fmt(L['stop'], 6)}"
+        zone += f" · price {_fmt(v['price'], 6)}{' IN ZONE' if v.get('price_in_zone') else ''}</span>"
+        sig_txt = ""
+        if sig:
+            sig_txt = (f"{e(sig['signal_at'][:16])}{' <b>NEW</b>' if new else ''}<br>{_fmt(sig['entry'], 6)} / {_fmt(sig['tp1'], 6)}"
+                       f"{(' (' + e(sig['tp1_source']) + ')') if sig.get('tp1_source') else ''} / {_fmt(sig.get('tp2'), 6)}"
+                       f"<br>R {sig['planned_r']:.2f}{' <span class=warn>below 1:3</span>' if sig.get('rr_caution') else ''}")
+        older = [o for o in (tr.get("open_trades") or []) if not sig or o["signal_at"] != sig.get("signal_at")]
+        if older:
+            sig_txt += "".join(f"<br><span class='muted'>open older leg: {e(o['signal_at'][:10])} @ {_fmt(o['entry'], 6)} "
+                               f"({e(o.get('state_name', ''))})</span>" for o in older)
+        flags = v.get("flags") or {}
+        conf = (f"{v.get('confluences', 0)}: " + ", ".join(k.replace('_', ' ') for k, x in flags.items() if x)) if flags else ""
+        if sig.get("confluence_detail"):
+            conf = f"{sig['conf']}: {e(sig['confluence_detail'])}"
+        sess = sig.get("session", "")
+        sess_txt = (e(sess) + ("" if sig.get("session_ok", True) else " <span class=warn>outside active session</span>")) if sess else ""
+        if it.get("news"):
+            sess_txt += f"<br><span class='warn'>{e(it['news'])}</span>"
+        out += (f"<tr><td><b>{'&#9733; ' if it.get('preferred') else ''}{e(it['symbol'])}</b></td><td>{track} {e(tf)}</td>"
+                f"<td class='{'long' if v['side'] == 'long' else 'short'}'>{v['side']}</td><td class='wrapc'>{e(v['state_name'])}</td>"
+                f"<td>{_fmt(v['a'], 6)} &rarr; {_fmt(v['b'], 6)}</td><td>{zone}</td><td class='wrapc'>{sig_txt}</td>"
+                f"<td class='wrapc'>{conf}</td><td class='wrapc'>{sess_txt}</td></tr>")
+    return out + "</table></div>"
+
+
+def render_structure_read(rows: list["Row"]) -> str:
+    """[OWNER code 0.15.0, sread-1] What each market is doing: BOS, reject / respect of the levels, overall vs recent
+    structure, what price needs to do to go higher / lower. Display only; it never qualifies a setup."""
+    e = html.escape
+    seen, reads = set(), []
+    for r in rows:
+        if r.symbol in seen or not r.structure_read:
+            continue
+        seen.add(r.symbol)
+        reads.append(r.structure_read)
+    if not reads:
+        return ""
+    order = {"long": 0, "short": 1, "watch": 2, "none": 3}
+    reads.sort(key=lambda x: (order.get(x.get("direction"), 4), x.get("symbol", "")))
+    out = ("<h2>Structure read: what each market is doing</h2><p class='muted'>Owner frame (sread-1): BOS, reject / "
+           "respect of the last swing levels and BOS level, overall (main swings) vs recent (internal swings) structure. "
+           "The Daily gives the direction; the 4H shows whether the lower timeframe is with it. Display only: it does not "
+           "change C1-C6, grades or the board. A reading frame, not a tested edge. sread-2: where an instrument has an "
+           "IPT personality profile (EURUSD first), each timeframe also shows where the current break, wick, swing and "
+           "54 EMA run sit in that instrument's own history (in-sample, not forward-tested).</p>"
+           "<div class='wrap'><table><tr><th>Instrument</th><th>Read</th><th>TF</th><th>Structure</th><th>Last BOS</th>"
+           "<th>Levels (reject / respect)</th><th>Candle</th><th>To go higher</th><th>To go lower</th><th>Looks</th></tr>")
+    for rd in reads:
+        tfs = rd.get("timeframes", {})
+        if rd.get("error") or not tfs:
+            out += f"<tr><td><b>{e(rd.get('symbol', '?'))}</b></td><td colspan='9' class='muted'>{e(rd.get('error', 'no read'))}</td></tr>"
+            continue
+        names = [n for n in ("W", "D", "4H") if n in tfs]
+        span = len(names) + sum(1 for n in names if "levels" in tfs[n] and (tfs[n].get("personality") or {}).get("notes"))
+        for i, n in enumerate(names):
+            t = tfs[n]
+            first = (f"<td rowspan='{span}'><b>{e(rd['symbol'])}</b></td>"
+                     f"<td rowspan='{span}' class='wrapc'><b>{e(rd['direction'])}</b><br>{e(rd['summary'])}</td>") if i == 0 else ""
+            if "levels" not in t:
+                out += f"<tr>{first}<td>{e(n)}</td><td colspan='7' class='muted'>{e(t.get('verdict_text', ''))}</td></tr>"
+                continue
+            lv = "<br>".join(f"{e(x['role'])} {e(x['name'])} {x['price']:.6g} ({x['distance_atr']:+} ATR): {e(x['behaviour'])}"
+                             for x in t["levels"])
+            out += (f"<tr>{first}<td>{e(n)}</td><td class='wrapc'>{e(t['structure'])}<br><span class='muted'>recent "
+                    f"{e(t['recent'])}; {e(' · '.join(t['swings']))}</span></td><td class='wrapc'>{e(t['bos_text'])}</td>"
+                    f"<td class='wrapc'>{lv}</td><td>{e(t['candle'])}</td><td class='wrapc'>{e(t['to_go_higher'])}</td>"
+                    f"<td class='wrapc'>{e(t['to_go_lower'])}</td><td class='wrapc'><b>{e(t['looks_like'])}</b> "
+                    f"({t['evidence']:+d})<br><span class='muted'>{e(t['verdict_text'].split(': ', 1)[-1])}</span></td></tr>")
+            pn = (t.get("personality") or {}).get("notes") or []
+            if pn:
+                out += (f"<tr><td colspan='8' class='wrapc muted'><b>{e(n)} personality</b> "
+                        f"({e(t['personality'].get('basis', ''))}):<br>" + "<br>".join(e(x) for x in pn) + "</td></tr>")
+    return out + "</table></div>"
+
+
 def render_trade_plans(rows: list["Row"]) -> str:
     """[OWNER cfg-0.14.0] One line per qualified or developing setup: entry range, SL, TP1, R:R grade."""
     e = html.escape
@@ -2317,12 +2609,15 @@ def render_trade_plans(rows: list["Row"]) -> str:
            "Fib -27% extension, else the swing to retake, else the next level; key level reversal = nearest level. "
            "R:R is TP1 reward over risk from the "
            "worst entry in the range. R:R grade: A 3:1+ (lowest risk), B 2:1+, C 1:1+ (minimum); below 1:1 is not a "
-           "trade. Separate from the confluence grade. Reference levels to check before execution, not orders.</p>")
+           "trade. Separate from the confluence grade. Reference levels to check before execution, not orders. "
+           "Scan confidence (cfg-0.21.0, SCF-1): the model's P(TP1 / TP2 / TP3 before the stop) next to the training "
+           "base rate. Information only: it never changes a grade, a section or a plan, and it is flagged \"model not "
+           "validated\" unless its out-of-sample check passed.</p>")
     if not plans:
         return out + "<p class='muted'>No setups to plan.</p>"
     out += ("<div class='wrap'><table><tr><th>Instrument</th><th>Dir</th><th>Setup</th><th>Entry range</th>"
             "<th>Stop loss</th><th>TP1</th><th class='num'>Risk</th><th class='num'>Reward</th>"
-            "<th class='num'>R:R</th><th>R:R grade</th><th>Note</th></tr>")
+            "<th class='num'>R:R</th><th>R:R grade</th><th>Note</th><th>Scan confidence (display only)</th></tr>")
     for r in plans:
         p = r.trade_plan
         g = p.get("rr_grade", "")
@@ -2336,7 +2631,8 @@ def render_trade_plans(rows: list["Row"]) -> str:
                 f"<td>{_fmt(p['entry_low'], 6)} to {_fmt(p['entry_high'], 6)}</td><td>{stop}</td><td>{tp1}</td>"
                 f"<td class='num'>{_fmt(p.get('risk'), 4)}</td><td class='num'>{_fmt(p.get('reward'), 4)}</td>"
                 f"<td class='num'><b>{rr}</b></td><td class='{gcls}'><b>{e(g or '–')}</b></td>"
-                f"<td class='wrapc'>{e(p.get('note', ''))}</td></tr>")
+                f"<td class='wrapc'>{e(p.get('note', ''))}</td>"
+                f"<td class='wrapc muted'>{e((r.trade_filter or {}).get('text', '–'))}</td></tr>")
     return out + "</table></div>"
 
 
@@ -2488,7 +2784,7 @@ _CSS = """
 
 
 def render_html(meta: dict, top: list[Row], all_rows: list[Row], footer: list[dict], broker: Optional[dict] = None,
-                news_view: Optional[dict] = None) -> str:
+                news_view: Optional[dict] = None, fib_conf: Optional[list[dict]] = None) -> str:
     e = html.escape
     css = _CSS
     fr ="".join(f"<span><b>{e(k)}:</b> {e(str(v))}</span>" for k, v in meta["freshness"].items())
@@ -2547,6 +2843,8 @@ def render_html(meta: dict, top: list[Row], all_rows: list[Row], footer: list[di
                      + (f"<td class='wrapc'>{dyn.html_block(r.dynamics, e)}</td>" if dyn_on else "") + "</tr>")
         body += "</table></div>"
     body += render_trade_plans(all_rows)
+    body += render_fib_confluence(fib_conf or [])   # cfg-0.22.0, display only
+    body += render_structure_read(all_rows)
     body += render_broker(broker)
     if news_view:
         body += render_news(news_view, ZoneInfo(news_view.get("tz", "America/Chicago")))
@@ -2593,14 +2891,47 @@ TRADE_PLAN_CSV_KEYS = ["entry_low", "entry_high", "stop", "tp1", "rr", "rr_grade
 
 
 def write_outputs(out_dir: Path, meta: dict, top: list[Row], all_rows: list[Row], footer: list[dict],
-                  broker: Optional[dict] = None, news_view: Optional[dict] = None) -> dict[str, Path]:
+                  broker: Optional[dict] = None, news_view: Optional[dict] = None,
+                  fib_conf: Optional[list[dict]] = None) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"scan_{meta['stamp']}_{meta['run_type'].replace(' ', '')}"
     paths = {"html": out_dir / f"{stem}.html", "json": out_dir / f"{stem}.json", "csv": out_dir / f"{stem}.csv"}
-    paths["html"].write_text(render_html(meta, top, all_rows, footer, broker, news_view), encoding="utf-8")
+    import sys as _motion_sys
+    from pathlib import Path as _MotionPath
+    _motion_dir = str(_MotionPath(__file__).resolve().parents[5] / "shared")
+    if _motion_dir not in _motion_sys.path:
+        _motion_sys.path.append(_motion_dir)
+    try:
+        from motion_context import context as _motion
+    except ImportError:
+        def _motion(*args):
+            return {"status": "unavailable", "display_only": True, "text": "Motion unavailable"}
+    try:
+        from yield_check import check as _rates
+    except ImportError:
+        def _rates(*args):
+            return {"display_only": True, "status": "UNAVAILABLE", "text": "Yield check unavailable"}
     payload = {"meta": meta, "top": [asdict(r) for r in top], "rows": [asdict(r) for r in all_rows], "instruments": footer}
+    for row in payload["top"] + payload["rows"]:
+        if not meta.get("demo"):
+            row["motion"] = _motion(row["symbol"], meta.get("asof_utc"))
+            row["yield_check"] = _rates(row["symbol"], row["direction"], meta.get("asof_utc"))
+    if fib_conf:
+        payload["fib_confluence"] = fib_conf   # cfg-0.22.0, display only
     if broker:
         payload["broker"] = {k: v for k, v in broker.items() if k != "account"}
+    page = render_html(meta, top, all_rows, footer, broker, news_view, fib_conf)
+    readings = {r["symbol"]: r["motion"]["text"] for r in payload["rows"] if "motion" in r}
+    if readings:
+        from html import escape
+        panel = "<details><summary>Previous session movement (research only)</summary><ul>"
+        panel += "".join("<li>" + escape(readings[k]) + "</li>" for k in sorted(readings))
+        page = page.replace("</main>", panel + "</ul></details></main>", 1)
+    if readings:
+        panel = "<details open><summary>Weekly yield cross-check (context only)</summary><ul>"
+        panel += "".join("<li>" + escape(r["yield_check"]["text"]) + "</li>" for r in payload["rows"])
+        page = page.replace("</main>", panel + "</ul></details></main>", 1)
+    paths["html"].write_text(page, encoding="utf-8")
     paths["json"].write_text(json.dumps(payload, indent=1, default=str), encoding="utf-8")
     flat_keys = ["symbol", "group", "direction", "section", "rank", "c1", "c2", "c3", "c4", "c5", "c6", "technical",
                  "setup", "grade", "grade_note", "c3_levels", "c3_golden", "stacked", "weekly", "dxy", "cot_points", "sentiment_points", "total", "ref_price", "ref_time", "zone_level", "zone_kind",
@@ -2970,6 +3301,12 @@ def write_journal(cfg: dict, base: Path, out_dir: Path, client: Optional[Mt5Clie
     decisions = pd.read_csv(p_dec) if p_dec.exists() else pd.DataFrame()
     disp_tz = ZoneInfo(cfg.get("display_timezone", "America/Chicago"))
     out_dir.mkdir(parents=True, exist_ok=True)
+    risk_path = base / "logs" / "original_risk.sqlite"
+    if risk_path.exists() and jcfg.get("risk_account_id"):
+        from risk_journal import RiskJournal
+        risk_journal = RiskJournal(risk_path)
+        risk_journal.enrich(trades, account=jcfg["risk_account_id"])
+        risk_journal.observe(trades, account=jcfg["risk_account_id"], observed_at=pd.Timestamp.now(tz=UTC))
     path = out_dir / "journal.html"
     path.write_text(render_journal_html(asof, disp_tz, acct, history, trades, cash, status, latest_dashboard, days,
                                         decisions), encoding="utf-8")
@@ -2978,7 +3315,8 @@ def write_journal(cfg: dict, base: Path, out_dir: Path, client: Optional[Mt5Clie
         wr = csv.writer(fh)
         wr.writerow(["position_id", "symbol", "mt5_symbol", "direction", "volume", "open_utc", "entry_price", "close_utc",
                      "exit_price", "net", "status", "comment", "scan_asof_utc", "scan_age_hours"] + list(JOURNAL_CONF_KEYS)
-                    + ["confluences_met", "confluences_missing", "scan_config_version"])
+                    + ["confluences_met", "confluences_missing", "scan_config_version",
+                       "initial_risk", "net_r", "initial_risk_status"])
         for t in trades:
             cf = t.get("confluences") or {}
             wr.writerow([t["position_id"], t["symbol"], t["mt5_symbol"], t["direction"], t["volume"], fmt_ts(t["open_ts"]),
@@ -2986,7 +3324,8 @@ def write_journal(cfg: dict, base: Path, out_dir: Path, client: Optional[Mt5Clie
                          fmt_ts(cf.get("scan_asof")), cf.get("age_hours")]
                         + [("; ".join(cf[k]) if k == "flags" and cf.get(k) else cf.get(k)) for k in JOURNAL_CONF_KEYS]
                         + ([confluences_text(cf), confluences_text(cf, met=False), cf.get("config_version")] if cf
-                           else ["", "", ""]))
+                           else ["", "", ""])
+                        + [t.get("initial_risk"), t.get("net_r"), t.get("initial_risk_status", "unavailable")])
     LOG.info("journal: %d positions, %d open; wrote %s", len(trades), sum(1 for t in trades if t["status"] != "closed"), path)
     return path
 
@@ -3037,16 +3376,18 @@ def next_scheduled(now: pd.Timestamp, cfg: dict) -> tuple[pd.Timestamp, str]:
 
 def _dynamics_hooks() -> "dyn.Hooks":
     """[Dyn 7] The v1.0 helpers the dynamics layer borrows; it never redefines them."""
-    return dyn.Hooks(find_pivots=find_pivots, alternating_upto=alternating_upto, weekly_from_daily=weekly_from_daily,
+    return dyn.Hooks(find_swings=find_swings, alternating_upto=alternating_upto, weekly_from_daily=weekly_from_daily,
                      in_roll_window=in_roll_window, nearest_level=nearest_level)
 
 
-def _dynamics_v10_structure(bars: dict[str, pd.DataFrame], w: int) -> dict[str, str]:
-    """The v1.0 structure on each timeframe as the scanner reads it (two bar pivots on the scoring window), for
-    the dyn_structure_agrees comparison [Dyn S2]."""
+def _dynamics_v10_structure(bars: dict[str, pd.DataFrame], cfg: dict, tick: float) -> dict[str, str]:
+    """The structure on each timeframe as the scanner reads it (main swings on the scoring window), for the
+    dyn_structure_agrees comparison [Dyn S2]."""
     out = {}
+    tol = struct_tol(cfg, tick)
     for tf, df in ((TF_4H, bars[TF_4H]), (TF_D, bars[TF_D]), (dyn.TF_W, weekly_from_daily(bars[TF_D]))):
-        out[tf] = (structure(alternating_upto(find_pivots(df, w), len(df) - 1)) or "mixed") if len(df) else "mixed"
+        out[tf] = ((structure(alternating_upto(find_swings(df, cfg, tick, MAIN), len(df) - 1), tol) or "mixed")
+                   if len(df) else "mixed")
     return out
 
 
@@ -3064,6 +3405,10 @@ def run_scan(cfg: dict, base: Path, run: str, asof: pd.Timestamp, source: str, d
         if not client.connect():
             LOG.warning("MT5 unavailable (%s); currency pairs use TradingView", client.status)
     try:
+        if not demo and source != "csv" and cfg.get("fx_live", {}).get("enabled", False):
+            from fx_live_data import capture
+            feed = capture(client, cfg, base)
+            LOG.info("FX live feed: %s/%s pairs ready", feed['ready'], len(feed['pairs']))
         return _run_scan(cfg, base, run_type, daily_cutoff, universe, by_sym, asof, source, demo, out_dir, client)
     finally:
         if client:
@@ -3078,7 +3423,11 @@ def _run_scan(cfg: dict, base: Path, run_type: str, daily_cutoff: pd.Timestamp, 
     elif source == "csv":
         src = CsvSource(cfg, base)
     elif client and client.mt5 and cfg["bars"].get("fx_source") == "mt5":
-        src = RoutedSource(Mt5Source(client, cfg), TradingViewSource(cfg), int(cfg["bars"]["min_completed_bars"]))
+        from fx_live_data import discover_cfds
+        cfd_map, _ = discover_cfds(client, cfg) if cfg.get('fx_live', {}).get('include_cfds', False) else ({}, {})
+        client.symbol_map.update(cfd_map)
+        client.reverse_map.update({v: k for k, v in cfd_map.items()})
+        src = RoutedSource(Mt5Source(client, cfg), TradingViewSource(cfg), int(cfg["bars"]["min_completed_bars"]), cfd_map)
     else:
         src = TradingViewSource(cfg)
 
@@ -3135,10 +3484,12 @@ def _run_scan(cfg: dict, base: Path, run_type: str, daily_cutoff: pd.Timestamp, 
         sent = engine.score(inst, recent, asof) if tone.kind != "off" else {"S": None, "weight_sum": 0, "thin": True, "drivers": []}
         cal = next_event(events, inst.calendar_currencies, asof, cfg.get("calendar", {}))
         rows = score_instrument(inst, bars, cfg, reading, sent, cal, engine, dxy_bias)
-        results.append(InstrumentResult(inst, rows, [], src.provider(inst), last))
+        trade_filter_display(rows, inst, _H1_FOR_TRADE_FILTER.get(inst.symbol), cfg)   # cfg-0.21.0, display only
+        fcd = fib_confluence_display(inst, _H1_FOR_TRADE_FILTER.get(inst.symbol), bars.get(dyn.TF_D_FULL), cal, cfg)  # cfg-0.22.0
+        results.append(InstrumentResult(inst, rows, [], src.provider(inst), last, fib_confluence=fcd))
         all_rows += rows
         scan_data.append(dyn.InstrumentData(inst, bars, rows,
-                                            _dynamics_v10_structure(bars, int(cfg["features"]["pivot_width"])) if dyn_on else {}))
+                                            _dynamics_v10_structure(bars, cfg, inst.tick) if dyn_on else {}))
 
     top = rank(all_rows, 5)
     mark_same_underlying(top, by_sym)
@@ -3204,8 +3555,9 @@ def _run_scan(cfg: dict, base: Path, run_type: str, daily_cutoff: pd.Timestamp, 
     prev_file, prev = previous_grades(od)
     prev_exits = previous_exits(od)
     if broker and broker.get("positions"):
-        annotate_structure(broker["positions"], all_rows, by_sym)
-    paths = write_outputs(od, meta, top, all_rows, footer, broker, news_view)
+        annotate_structure(broker["positions"], all_rows, by_sym, od)
+    fib_conf = [{"symbol": r.inst.symbol, "group": r.inst.group, **r.fib_confluence} for r in results if r.fib_confluence]
+    paths = write_outputs(od, meta, top, all_rows, footer, broker, news_view, fib_conf)
     if not demo:
         alert_new_setups(cfg, new_graded(prev, all_rows), prev_file, paths["html"])
         alert_exits(cfg, (broker or {}).get("positions", []), prev_exits, paths["html"])
@@ -3260,21 +3612,102 @@ def previous_exits(out_dir: Path) -> dict:
     return {}
 
 
-def annotate_structure(positions: list[dict], rows: list[Row], by_sym: dict[str, Instrument]) -> None:
-    """[OWNER cfg-0.10.0] Gold, S&P and oil positions: Daily violated = get out; 4H broke, Daily intact = stay in."""
+def entry_scan_row(out_dir: Optional[Path], symbol: str, direction: str, open_utc: str) -> Optional[dict]:
+    """[OWNER cfg-0.19.0] The full row of the newest live scan at or before the position opened ('YYYY-mm-dd HH:MM' UTC)."""
+    if out_dir is None or not Path(out_dir).exists():
+        return None
+    try:
+        t0 = pd.Timestamp(open_utc, tz=UTC)
+    except (TypeError, ValueError):
+        return None
+    for p in sorted(Path(out_dir).glob("scan_*.json"), reverse=True):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        m = d.get("meta", {})
+        if m.get("demo") or "asof_utc" not in m or pd.Timestamp(m["asof_utc"], tz=UTC) > t0:
+            continue
+        for r in d.get("rows", []):
+            if r.get("symbol") == symbol and r.get("direction") == direction:
+                return r
+    return None
+
+
+def confluences_standing(entry: dict, now: "Row", weekly_asset: bool,
+                         opened: Optional[pd.Timestamp] = None) -> tuple[int, list[str], list[str]]:
+    """[OWNER cfg-0.19.0] Which of the entry's confluences still stand on the latest Daily close.
+    Lost: C1 when the Daily bias (Weekly for Weekly assets) no longer points the trade's way; C2 when a Daily close
+    went through the entry key level zone against the trade; C3 when a Daily close went beyond the entry impulse's
+    78.6%; C6 when the structure it relied on is broken. C4 (a printed candle) and C5 (EMA, watch only) stay.
+    Returns (count standing, lost names, watch notes)."""
+    d, cl = now.direction, now.daily_close
+    # a Daily close only counts against the trade if that Daily bar ended after the position opened
+    if opened is not None and now.daily_close_utc and pd.Timestamp(now.daily_close_utc) <= opened:
+        cl = None
+    sgn = 1 if d == LONG else -1
+
+    def beyond(lvl) -> bool:
+        return cl is not None and lvl is not None and sgn * (cl - float(lvl)) < 0
+
+    lost, watch = [], []
+    had = [k for k in CONF_KEYS if flag(entry.get(k))]
+    for k in had:
+        if k == "c1" and ((now.weekly != d) if weekly_asset else (now.daily_bias != d)):
+            lost.append("C1")
+        elif k == "c2" and beyond(entry.get("zone_low") if d == LONG else entry.get("zone_high")):
+            lost.append("C2")
+        elif k == "c3" and beyond((entry.get("plan") or {}).get("stop_786")):
+            lost.append("C3")
+        elif k == "c6" and (now.daily_struct if weekly_asset else now.h4_struct) == "broken":
+            lost.append("C6")
+        elif k == "c5" and not now.c5:
+            watch.append("EMA 8/14 crossed back: momentum shifting, watch closely")
+    return len(had) - len(lost), lost, watch
+
+
+def annotate_structure(positions: list[dict], rows: list[Row], by_sym: dict[str, Instrument],
+                       out_dir: Optional[Path] = None) -> None:
+    """[OWNER cfg-0.10.0, cfg-0.19.0] Every open position, FX included, checked on each run: Daily lower low =
+    get out; entry confluences below 3 = get out; first Daily lower high = tighten the stop; 4H broke with the
+    Daily intact = stay in. Shorts mirror."""
     idx = {(r.symbol, r.direction): r for r in rows}
     for p in positions:
         inst, r = by_sym.get(p["symbol"]), idx.get((p["symbol"], p["direction"]))
-        if inst and r and uses_weekly(inst):
-            p["structure"], p["structure_note"] = exit_check(r.daily_struct, r.daily_bias, r.h4_struct, p["direction"])
+        if not (inst and r):
+            continue
+        entry = entry_scan_row(out_dir, p["symbol"], p["direction"], p.get("open_utc", ""))
+        try:
+            opened = pd.Timestamp(p.get("open_utc", ""), tz=UTC)
+        except (TypeError, ValueError):
+            opened = None
+        kept, lost, watch = (confluences_standing(entry, r, uses_weekly(inst), opened) if entry else (None, [], []))
+        p["structure"], note = exit_check(r.daily_struct, r.daily_bias, r.h4_struct, p["direction"],
+                                          r.daily_counter_swing, kept)
+        if p["structure"] == "tighten" and r.protect_level is not None and p.get("open_price") is not None:
+            sgn = 1 if p["direction"] == LONG else -1
+            up = p.get("price") is not None and sgn * (p["price"] - p["open_price"]) > 0
+            lvl = r.protect_level
+            if up:
+                lvl = max(lvl, p["open_price"]) if sgn > 0 else min(lvl, p["open_price"])
+            note += f"; suggested stop {_fmt(lvl, 6)}" + (" (at least breakeven)" if up else "")
+        extra = ([f"confluences standing {kept}" + (f" (lost {', '.join(lost)})" if lost else "")]
+                 if kept is not None else ["no scan before entry: confluences not checked"])
+        p["structure_note"] = "; ".join([note] + extra + watch)
+        p["confluences_standing"] = kept
 
 
 def alert_exits(cfg: dict, positions: list[dict], prev: dict, html_path: Path) -> None:
     """Notify once when a position's Daily structure becomes violated (not again while it stays violated)."""
+    tight = [p for p in positions if p.get("structure") == "tighten" and prev.get(p["ticket"]) not in ("tighten", "exit")]
+    if tight and cfg.get("alerts", {}).get("windows_toast", True):   # [OWNER cfg-0.19.0] yellow flag, once
+        windows_toast(f"Scanner: TIGHTEN {len(tight)} position{'s' if len(tight) > 1 else ''}",
+                      "\n".join(f"{p['symbol']} {p['direction']} #{p['ticket']}: {p.get('structure_note', '')}"
+                                for p in tight[:4]), html_path)
     hits = [p for p in positions if p.get("structure") == "exit" and prev.get(p["ticket"]) != "exit"]
     if not hits:
         return
-    lines = [f"{p['symbol']} {p['direction']} #{p['ticket']}: Daily structure violated, get out" for p in hits]
+    lines = [f"{p['symbol']} {p['direction']} #{p['ticket']}: {p.get('structure_note', 'get out')}" for p in hits]
     LOG.warning("exit signals: %s", "; ".join(lines))
     if cfg.get("alerts", {}).get("windows_toast", True):
         windows_toast(f"Scanner: EXIT {len(hits)} position{'s' if len(hits) > 1 else ''}", "\n".join(lines[:4]), html_path)
@@ -3375,8 +3808,14 @@ def daemon(cfg: dict, base: Path, source: str) -> None:
     while True:
         t, k = next_scheduled(pd.Timestamp.now(tz=UTC), cfg)
         LOG.info("next run %s at %s UTC", k, t)
+        # Sleep in short steps and re-read the wall clock each time: on Windows a long
+        # time.sleep() pauses while the PC is asleep, which delayed scans by the sleep time.
         while (wait := (t - pd.Timestamp.now(tz=UTC)).total_seconds()) > 0:   # timers can wake early
-            time.sleep(max(0.5, wait))
+            time.sleep(min(60.0, max(0.5, wait)))
+        late = (pd.Timestamp.now(tz=UTC) - t).total_seconds()
+        if late > 1800:   # woke well past the slot (PC was asleep): scan now, stamped now
+            LOG.warning("woke %.0f min after the %s slot; running it now", late / 60, k)
+            t = pd.Timestamp.now(tz=UTC).floor("min")
         try:
             run_scan(cfg, base, k, t, source, demo=False)   # stamped with the scheduled minute
         except Exception:  # noqa: BLE001

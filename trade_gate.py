@@ -41,10 +41,11 @@ import argparse
 import csv
 import json
 import logging
+import sqlite3
 import sys
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,12 +57,17 @@ import yaml
 import broker_v11_algo as bv
 import news as newsmod
 import scanner as sc
+from risk_journal import RiskJournal, capture_ticket
 
-GATE_VERSION = "0.1.0"
+GATE_VERSION = "0.3.0"
 MAGIC = 5110001                 # marks every order this gate sends
 CONFIRM_WORD = "CONFIRM"
 OVERRIDE_WORD = "OVERRIDE"
 RULES = bv.StrategyConfig()     # v1.0 geometry and risk ceilings, never edited here
+# [OWNER gate-0.3.0, 2026-11-16] Owner risk caps used for sizing and the algo ceiling: 0.5 % per idea, 1.5 % total
+# open risk (journal review 2026-11-12). The v1.0 geometry above is unchanged; research keeps its own 2 % / 5 %.
+OWNER_RISK = replace(RULES, idea_risk_pct=Decimal("0.005"), portfolio_risk_pct=Decimal("0.015"))
+MIN_COUNTED = 3                 # [OWNER gate-0.3.0] any 3+ of C1-C6, named by the owner before every ticket
 LOG = logging.getLogger("trade_gate")
 BASE = Path(__file__).resolve().parent
 
@@ -90,6 +96,7 @@ class Account:
     symbols: dict = field(default_factory=dict)     # scanner symbol -> broker symbol
     instruments: list = field(default_factory=list) # scanner symbols this account trades; empty = all
     value_per_point: dict = field(default_factory=dict)  # manual: account ccy per 1.0 price move per lot
+    risk_profile: str = ""                         # prop-specific accounts bypass the legacy 2%/5% gate
 
     def trades(self, symbol: str) -> bool:
         return not self.instruments or symbol in self.instruments
@@ -390,7 +397,7 @@ class Ticket:
                f"  lots {fmt_levels(self.lots)}{' (entered by you)' if self.lots_manual else ''}"]
         if self.risk is not None:
             out.append(f"  risk at stop {self.risk:,.2f} {cur}   allowed {self.allowed:,.2f} {cur} "
-                       f"(2% of {self.capital:,.2f}, within the 5% portfolio cap)"
+                       f"({OWNER_RISK.idea_risk_pct * 100:g}% of {self.capital:,.2f}, within the {OWNER_RISK.portfolio_risk_pct * 100:g}% open-risk cap)"
                        if self.allowed is not None and self.capital is not None else f"  risk at stop {self.risk:,.2f} {cur}")
         out += [f"  note: {n}" for n in self.notes]
         if self.modifications:
@@ -622,6 +629,16 @@ class Gate:
             t = Ticket(uuid.uuid4().hex[:10], stamp, row, Account("-", "-", "manual"))
             log_decision(self.base, decision_row(t, "skipped", self.now()))
             return []
+        # [OWNER gate-0.3.0] pre-trade log: the owner names the 3+ checks being counted and the reason
+        counted = self.ask_counted(row)
+        if counted is None:
+            t = Ticket(uuid.uuid4().hex[:10], stamp, row, Account("-", "-", "manual"))
+            log_decision(self.base, decision_row(t, f"skipped (fewer than {MIN_COUNTED} checks named)", self.now()))
+            return []
+        why = self.p.ask("Why this trade, and where is the idea wrong? (one line)")
+        unmet = [k.upper() for k in counted if not sc.flag(row.get(k))]
+        self._pretrade = [f"counted: {' '.join(k.upper() for k in counted)}", f"why: {why or '(blank)'}"] + (
+            [f"owner read, scanner shows not met: {' '.join(unmet)}"] if unmet else [])
         accts = [a for a in self.accounts if a.trades(row["symbol"])]
         if not accts:
             say("    no account in accounts.yaml trades this instrument")
@@ -640,12 +657,30 @@ class Gate:
             return []
         return [t for t in (self.ticket_for(row, stamp, inst, a) for a in chosen) if t]
 
+    def ask_counted(self, row: dict) -> Optional[list]:
+        """[OWNER gate-0.3.0] Which 3+ of C1-C6 the owner is counting. Up to 3 tries; None = not enough named."""
+        met = " ".join(k[1] for k in sc.CONF_KEYS if sc.flag(row.get(k)))
+        for _ in range(3):
+            a = self.p.ask(f"Which {MIN_COUNTED}+ checks are you counting? numbers 1-6 (scanner shows met: {met or 'none'})", met)
+            ks = []
+            for x in a.replace(",", " ").replace("C", " ").replace("c", " ").split():
+                if x.isdigit() and 1 <= int(x) <= 6 and f"c{x}" not in ks:
+                    ks.append(f"c{x}")
+            if len(ks) >= MIN_COUNTED:
+                return sorted(ks)
+            self.p.say(f"    need at least {MIN_COUNTED} different checks")
+        return None
+
     def ticket_for(self, row: dict, stamp: str, inst: sc.Instrument, acct: Account) -> Optional[Ticket]:
         say = self.p.say
+        if acct.risk_profile or acct.id == "blaze_100k_manual":
+            say(f"  {acct.label}: use blaze_manual.py with fresh account/quote inputs. "
+                "The legacy 2%/5% sizing, ladder, override and order paths are disabled for this tagged account.")
+            return None
         tick = tick_of(inst)
         t = Ticket(uuid.uuid4().hex[:10], stamp, row, acct)
         entries, stop, tp1, tp2, notes = propose_levels(row, inst)
-        t.entries, t.stop, t.tp1, t.tp2, t.notes = entries, stop, tp1, tp2, notes
+        t.entries, t.stop, t.tp1, t.tp2, t.notes = entries, stop, tp1, tp2, list(getattr(self, "_pretrade", [])) + notes
         t.weights = list(RULES.ladder_weights) if entries else []
         sess = self.session(acct)
         # risk budget and contract value
@@ -671,7 +706,7 @@ class Gate:
             t.capital, t.allowed = K, Decimal(0)
         elif K:
             t.capital = K
-            t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), RULES)
+            t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), OWNER_RISK)
         cost = cost_per_lot(acct, spec, tick)
         if not t.entries:
             # No impulse: v1.0 defines no ladder, stop or targets, so start from a market entry and the
@@ -716,7 +751,8 @@ class Gate:
         # who places it
         ok, why = algo_permission(acct, self.settings, sess.mode if sess else None, sess.algo_on if sess else None)
         if ok and t.over_risk():
-            ok, why = False, "risk is above the 2% / 5% ceiling; algo orders must stay inside it"
+            ok, why = False, (f"risk is above the {OWNER_RISK.idea_risk_pct * 100:g}% / {OWNER_RISK.portfolio_risk_pct * 100:g}% "
+                                  "ceiling; algo orders must stay inside it")
         if ok and blackout:
             ok, why = False, blackout
         choice = self.p.ask(f"Who places it? m = manual (you place it), a = algo{'' if ok else ' (unavailable: ' + why + ')'}", "m")
@@ -737,6 +773,10 @@ class Gate:
                else "record this as approved; you place it yourself")
         if self.p.ask(f"Type {CONFIRM_WORD} to {act}. Anything else cancels") != CONFIRM_WORD:
             return self.finish(t, "cancelled", "not confirmed")
+        try:
+            capture_ticket(RiskJournal(self.base / "logs" / "original_risk.sqlite"), t, spec, self.now())
+        except (ValueError, OSError, ArithmeticError, sqlite3.Error) as exc:
+            return self.finish(t, "failed (nothing sent)", f"original-risk snapshot failed: {exc}")
         if t.mode == "manual":
             say("  Approved. Place it on your platform; it is logged and will show on the journal page.")
             return self.finish(t, "approved (manual)", "")

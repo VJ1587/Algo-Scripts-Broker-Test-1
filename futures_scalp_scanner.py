@@ -3,8 +3,8 @@
 Futures Scalp Scanner
 =====================
 
-Scans ES, NQ, CL and GC on 5 minute and 1 minute bars for the seven setups in the
-WSGTA Futures Rule Book (updated October 2026). It finds trades; it places no orders.
+Scans ES, NQ, CL, GC and HG, plus the OANDA CFDs XTIUSD, XAUUSD and XCUUSD, on 5 minute and 1 minute bars for the
+seven setups in the WSGTA Futures Rule Book (updated October 2026). It finds trades; it places no orders.
 
 Setups (rulebook name -> function)
     The MOMO / Base Trade            momo_base       5m base, stop market N ticks beyond it
@@ -12,7 +12,8 @@ Setups (rulebook name -> function)
     Regular Moving Average (RMA)     rma_trade       extended N ticks / 2 ATR from 30/65/200 EMA, pivot, VWAP;
                                                      limit back at the level
     Far From Moving Average (FFMA)   ffma_trade      5m RSI > 80 / < 20 far from the EMAs, market on the 1m turn
-    Double Bottom / Double Top       dbdt_trade      after an N-point move, limit at the second test
+    Double Bottom / Double Top       dbdt_trade      after an N-point move, limit at the second test; the first
+                                                     bottom / top is an internal msema-1 swing (0.2.0)
     Open Range Breakout (ORB)        orb_trades      MOMO: stop market on the ORB break; Trend: limit back at
                                                      the ORB edge after the break extends N ticks
     1-Min Range Break (Ken Sico)     range_break     5m + 1m trend, 3+ bar flat top/bottom, stop limit 1 tick out
@@ -59,9 +60,10 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("PyYAML is required: pip install pyyaml")
 
+import market_structure as mstruct
 from scanner import atr, ema, windows_toast
 
-SCALP_CODE_VERSION = "0.1.0"
+SCALP_CODE_VERSION = "0.2.0"   # 0.2.0: DB/DT first test = msema-1 swing (market_structure.py, scalp-cfg-0.4.0)
 UTC = timezone.utc
 LOG = logging.getLogger("scalp")
 LONG, SHORT = "long", "short"
@@ -69,6 +71,7 @@ TF_1M, TF_5M = "1m", "5m"
 TF_DELTA = {TF_1M: pd.Timedelta(minutes=1), TF_5M: pd.Timedelta(minutes=5)}
 STATUS_RANK = {"TRIGGERED": 0, "AT LEVEL": 1, "ARMED": 2, "WATCH": 3}
 SETUP_KEYS = ["momo", "trend", "rma", "ffma", "dbdt", "orb", "range_break"]
+MAIN, INTERNAL = "main", "internal"   # [STRUCT msema-1] swing levels (market_structure.py)
 
 
 # =============================================================================
@@ -82,6 +85,7 @@ class Instrument:
     tv_exchange: str
     tick: float
     tick_value: float
+    fut_contract: Optional[int] = None   # 1 = front-month continuous futures; None = spot / CFD symbol
 
     @property
     def decimals(self) -> int:
@@ -118,11 +122,16 @@ class Signal:
 
 def load_config(path: Path) -> dict:
     with open(path, "r", encoding="utf-8") as fh:
-        return yaml.safe_load(fh)
+        cfg = yaml.safe_load(fh)
+    mstruct.level(cfg, MAIN), mstruct.level(cfg, INTERNAL)   # [STRUCT msema-1] fail fast on a bad structure block
+    if cfg["setups"]["dbdt"]["structure_level"] not in (MAIN, INTERNAL):
+        raise ValueError("setups.dbdt.structure_level must be main or internal")
+    return cfg
 
 
 def build_instruments(cfg: dict) -> dict[str, Instrument]:
-    return {s: Instrument(s, d["tv_symbol"], d["tv_exchange"], float(d["tick"]), float(d["tick_value"]))
+    return {s: Instrument(s, d["tv_symbol"], d["tv_exchange"], float(d["tick"]), float(d["tick_value"]),
+                          d.get("fut_contract"))
             for s, d in cfg["instruments"].items()}
 
 
@@ -209,7 +218,7 @@ class TradingViewSource(BarSource):
         for attempt in range(int(self.cfg.get("retries", 3))):
             try:
                 df = self.tv.get_hist(symbol=inst.tv_symbol, exchange=inst.tv_exchange, interval=iv,
-                                      n_bars=int(n), fut_contract=1)
+                                      n_bars=int(n), fut_contract=inst.fut_contract)
                 time.sleep(float(self.cfg.get("request_pause_sec", 1.0)))
                 if df is None or df.empty:
                     raise RuntimeError("empty response")
@@ -241,7 +250,8 @@ class CsvSource(BarSource):
 class DemoSource(BarSource):
     """Synthetic 1m random walk with trending regimes. Offline testing only, never for decisions."""
     name = "demo"
-    START = {"ES": 6700.0, "NQ": 24500.0, "CL": 62.0, "GC": 4000.0}   # placeholder levels, not market data
+    START = {"ES": 6700.0, "NQ": 24500.0, "CL": 62.0, "GC": 4000.0, "HG": 5.0,
+             "XTIUSD": 62.0, "XAUUSD": 4000.0, "XCUUSD": 5.0}   # placeholder levels, not market data
 
     def __init__(self, asof: pd.Timestamp, seed: int = 11):
         self.asof, self.seed = asof, seed
@@ -541,15 +551,10 @@ def ffma_trade(f5: Frame, f1: Frame, inst: Instrument, p: dict, cfg: dict) -> li
                         f5.df.index[s], note + "; wait for the 1m turn toward the EMAs")]
 
 
-def find_pivots(h: np.ndarray, l: np.ndarray, w: int) -> tuple[list[int], list[int]]:
-    """Swing highs / lows confirmed by w bars on each side."""
-    hi, lo = [], []
-    for k in range(w, len(h) - w):
-        if h[k] == h[k - w:k + w + 1].max() and h[k] > h[k - w:k].max():
-            hi.append(k)
-        if l[k] == l[k - w:k + w + 1].min() and l[k] < l[k - w:k].min():
-            lo.append(k)
-    return hi, lo
+def find_swings(f: Frame, inst: Instrument, cfg: dict, which: str = INTERNAL) -> list[mstruct.Pivot]:
+    """[STRUCT msema-1] Committed main or internal swings on a frame (market_structure.find_swings), with the
+    instrument's rule tick for the fixed-tick confirmation distance. Replaces find_pivots (w-bar pivots)."""
+    return mstruct.find_swings(f.col("high"), f.col("low"), f.col("close"), inst.tick, mstruct.level(cfg, which))
 
 
 def dbdt_trade(f5: Frame, inst: Instrument, p: dict, cfg: dict) -> list[Signal]:
@@ -560,17 +565,19 @@ def dbdt_trade(f5: Frame, inst: Instrument, p: dict, cfg: dict) -> list[Signal]:
     if k < 40 or not np.isfinite(a):
         return []
     h, l, c = f5.col("high"), f5.col("low"), f5.col("close")
-    w, lb, plb = int(p["pivot_width"]), int(p["lookback_bars"]), int(p["prior_lookback_bars"])
+    lb, plb = int(p["lookback_bars"]), int(p["prior_lookback_bars"])
     move = p["min_move_ticks"][inst.symbol] * inst.tick
     tol = float(p["tolerance_atr"]) * a
     bounce = float(p["min_bounce_atr"]) * a
-    his, los = find_pivots(h, l, w)
+    # [STRUCT msema-1] the first bottom / top is the latest swing low / high of the structure_level (internal)
+    # sequence as it stood at the close of bar k; it must sit within lookback_bars
+    seq = mstruct.alternating_upto(find_swings(f5, inst, cfg, p["structure_level"]), k)
     out = []
-    for side, piv in ((LONG, los), (SHORT, his)):
-        cand = [q for q in piv if q >= k - lb]
-        if not cand:
+    for side, kind in ((LONG, "L"), (SHORT, "H")):
+        last = next((q for q in reversed(seq) if q.kind == kind), None)
+        if last is None or last.k < k - lb:
             continue
-        k1 = cand[-1]                                        # latest confirmed first bottom / top
+        k1 = last.k                                          # latest committed first bottom / top
         lvl = l[k1] if side == LONG else h[k1]
         pre = slice(max(0, k1 - plb), k1)
         prior_move = (h[pre].max() - lvl) if side == LONG else (lvl - l[pre].min())
@@ -820,8 +827,18 @@ def write_outputs(signals: list[Signal], errs: list[str], asof: pd.Timestamp, ou
         for s in signals:
             wr.writerow([s.status, s.symbol, s.setup, s.side, s.entry_type, s.entry, s.entry2, s.stop,
                          " ".join(map(str, s.targets)), s.risk_ticks, s.risk_usd, s.bar_time, s.note])
+    import sys as _motion_sys
+    from pathlib import Path as _MotionPath
+    _motion_dir = str(_MotionPath(__file__).resolve().parents[5] / "shared")
+    if _motion_dir not in _motion_sys.path:
+        _motion_sys.path.append(_motion_dir)
+    try:
+        from motion_context import context as _motion
+    except ImportError:
+        def _motion(*args):
+            return {"status": "unavailable", "display_only": True, "text": "Motion unavailable"}
     (out_dir / "latest.json").write_text(json.dumps(
-        {**meta, "asof": asof.isoformat(), "signals": [asdict(s) for s in signals], "errors": errs}, indent=1),
+        {**meta, "asof": asof.isoformat(), "signals": [dict(asdict(s), motion=_motion(s.symbol, asof)) for s in signals], "errors": errs}, indent=1),
         encoding="utf-8")
     return p
 

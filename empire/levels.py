@@ -1,7 +1,7 @@
 """Level engine: the 20 year price map.
 
 Two families of levels are scored side by side from day one: round number zones and levels the market
-made itself (yearly and quarterly extremes, major swing points). Each is tested against randomly placed
+made itself (yearly and quarterly extremes, market structure swing points). Each is tested against randomly placed
 levels under identical rules, and a zone is trusted only when it beats chance.
 
 Rules (doc defaults, all in personality_config.yaml levels:)
@@ -11,6 +11,8 @@ Rules (doc defaults, all in personality_config.yaml levels:)
     Respect   p = (R + 1) / (N + 2);  belief p ~ Beta(1 + R, 1 + N - R)
     Edge      Z = (p - p0) / sqrt(p0 (1 - p0) / N), p0 from random non-round levels
     Strength  S = sum |dP_k| / ATR_k * exp(-(t - t_k) / tau)
+    Swings    structure msema-1 (market_structure.py), level `swing_level` (default main: 4 / 4 bars,
+              confirmed by a move away of max(ATR14 x 1.5, 10 ticks)); replaced pivot_width 20.
 """
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+import market_structure as ms
 
 
 @dataclass
@@ -106,10 +110,13 @@ def round_levels(lo: float, hi: float, major: float, mid: float) -> list[tuple[f
     return out
 
 
-def market_levels(bars: pd.DataFrame, pivot_width: int, merge_within: float) -> list[tuple[float, str, pd.Timestamp]]:
-    """Completed yearly and quarterly highs and lows, plus major swing points, each with the date it became
-    known: the day after its period ended, or pivot_width bars after a swing. Close levels are merged and
-    the merged level is known from its earliest member."""
+def market_levels(bars: pd.DataFrame, swing_level: str, merge_within: float, tick: float,
+                  structure: Optional[dict] = None) -> list[tuple[float, str, pd.Timestamp]]:
+    """Completed yearly and quarterly highs and lows, plus market structure swing points (msema-1, level
+    `swing_level`), each with the date it became known: the day after its period ended, or the close of the
+    bar that confirmed the swing. Every committed swing counts, including one later replaced by a more
+    extreme swing of its side (it was a known level until then; keeping only survivors would look ahead).
+    Close levels are merged and the merged level is known from its earliest member."""
     cand: list[tuple[float, str, pd.Timestamp]] = []
     idx = bars.index
     last = idx[-1]
@@ -130,13 +137,11 @@ def market_levels(bars: pd.DataFrame, pivot_width: int, merge_within: float) -> 
                 cand.append((float(hi[t]), f"{lab} high {per}", known[0]))
             if pd.notna(lo[t]):
                 cand.append((float(lo[t]), f"{lab} low {per}", known[0]))
-    h, l = bars["high"].values, bars["low"].values
-    w = pivot_width
-    for i in range(w, len(bars) - w):
-        if h[i] == h[i - w:i + w + 1].max():
-            cand.append((float(h[i]), f"swing high {idx[i].date()}", idx[i + w]))
-        if l[i] == l[i - w:i + w + 1].min():
-            cand.append((float(l[i]), f"swing low {idx[i].date()}", idx[i + w]))
+    lv = ms.level({"structure": structure or {}}, swing_level)
+    h, l, c = (bars[k].to_numpy(float) for k in ("high", "low", "close"))
+    for p in ms.find_swings(h, l, c, tick, lv):
+        side = "high" if p.kind == "H" else "low"
+        cand.append((float(p.price), f"swing {side} {idx[p.k].date()}", idx[p.confirm]))
     cand.sort(key=lambda x: x[0])
     merged: list[tuple[float, str, pd.Timestamp]] = []
     group: list[tuple[float, str, pd.Timestamp]] = []
@@ -269,7 +274,9 @@ def build_map(symbol: str, bars: pd.DataFrame, atr: pd.Series, grid: dict, lcfg:
     zones: list[Zone] = []
     for lvl, fam in round_levels(lo, hi, major, mid):
         zones.append(Zone(lvl, fam, float(w[-1]), label=f"{fam.replace('_', ' ')} {lvl:g}"))
-    for lvl, lab, born in market_levels(b, int(lcfg.get("pivot_width", 20)), float(w[-1])):
+    tick = float(grid.get("tick") or 0.0) or max(abs(float(C[-1])), 1.0) * 1e-6   # grids carry tick (msema-1)
+    for lvl, lab, born in market_levels(b, str(lcfg.get("swing_level", "main")), float(w[-1]), tick,
+                                        lcfg.get("structure")):
         zones.append(Zone(lvl, "market", float(w[-1]), label=lab, born_i=int(b.index.searchsorted(born))))
     for p in pain:
         zones.append(Zone(float(p["level"]), "pain", float(w[-1]), label=p.get("label", "pain zone"), player=p.get("player"),

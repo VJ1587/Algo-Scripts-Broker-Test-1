@@ -1,0 +1,241 @@
+//@version=6
+// =============================================================================
+// Futures Scalp: TREND  (Pine v6 indicator; signals only, no orders)
+// Python source : futures_scalp_scanner.py  trend_trade()   SCALP_CODE_VERSION 0.1.0
+// Config        : scalp_config.yaml  version scalp-cfg-0.3.0 (product profiles)
+//                 (setups.trend, instruments, indicators.atr_len, atr_stop_mult)
+// MQL5          : mt5/Scripts/Futures_Scalp_Trend.mq5 (generated from mt5/templates/scalp/Trend.mql)
+// STATUS        : UNVERIFIED IN TRADINGVIEW. Written without a Pine compiler or runtime.
+//                 Compile in the Pine Editor and compare against Python output before use.
+// -----------------------------------------------------------------------------
+// Evaluation model: every confirmed 5-minute chart bar is one Python scan with asof = that bar's
+//   close (f5.last = current chart bar). Signals are gated by barstate.isconfirmed. No
+//   request.security is used.
+// Chart: 5-minute, continuous front month (ES1!, NQ1!, CL1!, GC1!), back-adjustment off, full
+//   electronic session (Python: tvDatafeed fut_contract=1).
+// Session / timezone: this setup uses no session boundary.
+// Indicators: EMA alpha 2/(n+1) seeded with the mean of the first n closes; ATR Wilder seeded with
+//   the mean of the first n true ranges from the second bar (scanner.py). Hand-written because
+//   ta.ema / ta.atr seed differently. Seeds are sequential sums (numpy mean is pairwise).
+// Rule: 9/15 EMA gap measured in ticks as (e9 - e15) / tick, like Instrument.ticks(); no row when
+//   |gap| > max_gap_ticks or gap == 0. Long needs both EMAs above their value slope_bars ago and
+//   close above the 15 EMA; AT LEVEL when the bar's low reached the 9 EMA. Python requires
+//   k >= 200 + slope_bars; Pine uses bar_index for k.
+// Rounding: Instrument.rt() half-even to the rule tick then decimals; entry2 (15 EMA) is rounded
+//   the same way. risk_ticks / risk_usd half-even at 1 and 2 decimals.
+// Output fields: status (1 TRIGGERED, 2 AT LEVEL, 3 ARMED, 0 none), side (+1 long, -1 short),
+//   entry (9 EMA), entry2 (15 EMA), stop, target1, target2, risk_ticks, risk_usd, bar_time_utc.
+//   As in Python, the 9 EMA lot has no stop and trails; the stop shown is for the 15 EMA lot and
+//   risk_ticks measures entry (9 EMA) to that stop.
+// Alerts: per side and status, fired when the (status, bar_time) key is new. ARMED alerts are
+//   extra (Python toasts only TRIGGERED / AT LEVEL); every bar is a new key here.
+// Not reproduced: the 1,200-bar fetch window (EMA200 / ATR seed at the window start in Python, at
+//   the first chart bar here), bar-count and stale-feed warnings, CSV / JSON output, toasts, loop.
+// =============================================================================
+indicator("Futures Scalp TREND", shorttitle="FS Trend", overlay=true, max_bars_back=500)
+
+// ---------- Inputs: product profile (scalp_config.yaml instruments) ----------
+string G_PROD = "Product profile (instruments)"
+string productIn = input.string("Auto", "Product", options=["Auto", "ES", "NQ", "CL", "GC", "HG", "MES", "MNQ", "MCL", "MGC", "MHG", "XTIUSD", "XAUUSD", "XCUUSD"], group=G_PROD, tooltip="Auto uses the chart root. scalp-cfg-0.3.0 rule families: XTIUSD (OANDA WTICOUSD) = CL, XAUUSD = GC, XCUUSD and HG = CL rules with the copper tick. Micros (MES, MNQ, MCL, MGC, MHG) use the parent rules and tick_value / 10. CFD risk_usd is for a futures-sized position (1,000 bbl, 100 oz, 25,000 lb), as in Python.")
+float tickES = input.float(0.25, "tick ES", inline="tick1", group=G_PROD)
+float tickNQ = input.float(0.25, "NQ", inline="tick1", group=G_PROD)
+float tickCL = input.float(0.01, "tick CL", inline="tick2", group=G_PROD)
+float tickGC = input.float(0.10, "GC", inline="tick2", group=G_PROD)
+float tvES = input.float(12.50, "tick_value ES", inline="tv1", group=G_PROD)
+float tvNQ = input.float(5.00, "NQ", inline="tv1", group=G_PROD)
+float tvCL = input.float(10.00, "tick_value CL", inline="tv2", group=G_PROD)
+float tvGC = input.float(10.00, "GC", inline="tv2", group=G_PROD)
+float tickCU = input.float(0.0005, "tick HG / XCUUSD", inline="tick3", group=G_PROD)
+float tvCU = input.float(12.50, "tick_value", inline="tick3", group=G_PROD)
+
+// ---------- Inputs: indicators and risk ----------
+string G_IND = "indicators / risk"
+int atrLen = input.int(14, "atr_len", minval=1, group=G_IND)
+float atrStopMult = input.float(1.0, "atr_stop_mult", group=G_IND)
+
+// ---------- Inputs: setups.trend ----------
+string G_SET = "setups.trend"
+int gapES = input.int(10, "max_gap_ticks ES", inline="gap1", group=G_SET)
+int gapNQ = input.int(40, "NQ", inline="gap1", group=G_SET)
+int gapCL = input.int(10, "max_gap_ticks CL", inline="gap2", group=G_SET)
+int gapGC = input.int(10, "GC", inline="gap2", group=G_SET)
+int slopeBars = input.int(3, "slope_bars", minval=1, group=G_SET)
+int tg1ES = input.int(8, "targets_ticks ES", inline="tgES", group=G_SET, tooltip="Second value 0 = no second target")
+int tg2ES = input.int(12, "", inline="tgES", group=G_SET)
+int tg1NQ = input.int(40, "targets_ticks NQ", inline="tgNQ", group=G_SET)
+int tg2NQ = input.int(0, "", inline="tgNQ", group=G_SET)
+int tg1CL = input.int(10, "targets_ticks CL", inline="tgCL", group=G_SET)
+int tg2CL = input.int(0, "", inline="tgCL", group=G_SET)
+int tg1GC = input.int(10, "targets_ticks GC", inline="tgGC", group=G_SET)
+int tg2GC = input.int(0, "", inline="tgGC", group=G_SET)
+
+// ---------- Helpers mirroring Python ----------
+roundHalfEven(float x) =>
+    float f = math.floor(x)
+    float diff = x - f
+    diff > 0.5 ? f + 1 : diff < 0.5 ? f : f % 2 == 0 ? f : f + 1
+
+pyRound(float x, int nd) =>
+    float p = math.pow(10, nd)
+    roundHalfEven(x * p) / p
+
+tickDecimals(float tk) =>
+    int d = 0
+    while d < 10 and math.abs(tk * math.pow(10, d) - math.round(tk * math.pow(10, d))) > 1e-9
+        d += 1
+    d
+
+rt(float px, float tk, int dec) =>
+    pyRound(roundHalfEven(px / tk) * tk, dec)
+
+makeSignal(int sgn, float entry, float stop, float t1, float t2, float tk, int dec, float tv) =>
+    float e = rt(entry, tk, dec)
+    float s = na(stop) ? na : rt(stop, tk, dec)
+    float g1 = na(t1) ? na : rt(e + sgn * t1 * tk, tk, dec)
+    float g2 = na(t2) ? na : rt(e + sgn * t2 * tk, tk, dec)
+    float risk = na(s) ? na : pyRound(math.abs(e - s) / tk, 1)
+    float usd = na(risk) ? na : pyRound(risk * tv, 2)
+    [e, s, g1, g2, risk, usd]
+
+pick(string p, float es, float nq, float cl, float gc) =>
+    p == "ES" ? es : p == "NQ" ? nq : p == "CL" ? cl : gc
+
+pyEma(float src, int n) =>
+    var int cnt = 0
+    var float acc = 0.0
+    var float val = na
+    cnt += 1
+    if cnt < n
+        acc += src
+    else if cnt == n
+        acc += src
+        val := acc / n
+    else
+        float a = 2.0 / (n + 1)
+        val := a * src + (1 - a) * val
+    val
+
+pyAtr(int n) =>
+    var int cnt = 0
+    var float acc = 0.0
+    var float val = na
+    float tr = math.max(high - low, math.abs(high - close[1]), math.abs(low - close[1]))
+    cnt += 1
+    int t = cnt - 1
+    if t >= 1
+        if t < n
+            acc += tr
+        else if t == n
+            acc += tr
+            val := acc / n
+        else
+            val := ((n - 1) * val + tr) / n
+    val
+
+statusName(int s) =>
+    s == 1 ? "TRIGGERED" : s == 2 ? "AT LEVEL" : s == 3 ? "ARMED" : s == 4 ? "WATCH" : ""
+
+fmtPx(float x) =>
+    na(x) ? "" : str.tostring(x)
+
+// ---------- Product profile and chart checks ----------
+// scalp-cfg-0.3.0: OANDA CFDs and HG take the futures rule family (XTIUSD = CL, XAUUSD = GC, XCUUSD and HG = CL
+// with the copper tick); micro roots take the parent rules with tick_value / 10.
+string rootIn = productIn == "Auto" ? syminfo.root : productIn
+string root = rootIn == "WTICOUSD" ? "XTIUSD" : rootIn
+bool isMicro = root == "MES" or root == "MNQ" or root == "MCL" or root == "MGC" or root == "MHG"
+string prod = isMicro ? str.substring(root, 1) : root
+bool isCopper = prod == "HG" or prod == "XCUUSD"
+string fam = prod == "XTIUSD" or isCopper ? "CL" : prod == "XAUUSD" ? "GC" : prod
+if fam != "ES" and fam != "NQ" and fam != "CL" and fam != "GC"
+    runtime.error("Product profile: chart root " + syminfo.root + " is not ES, NQ, CL, GC, HG, their micros, XTIUSD (WTICOUSD), XAUUSD or XCUUSD. Pick the product in the inputs.")
+if timeframe.in_seconds() != 300
+    runtime.error("Use a 5-minute chart: trend_trade() scans completed 5m bars.")
+float tick = isCopper ? tickCU : pick(fam, tickES, tickNQ, tickCL, tickGC)
+float tickValue = (isCopper ? tvCU : pick(fam, tvES, tvNQ, tvCL, tvGC)) * (isMicro ? 0.1 : 1.0)
+int dec = tickDecimals(tick)
+float maxGap = pick(fam, gapES, gapNQ, gapCL, gapGC)
+float tg1 = pick(fam, tg1ES, tg1NQ, tg1CL, tg1GC)
+float tg2raw = pick(fam, tg2ES, tg2NQ, tg2CL, tg2GC)
+float tg2 = tg2raw > 0 ? tg2raw : na
+
+// ---------- Indicators ----------
+float atr5 = pyAtr(atrLen)
+float e9 = pyEma(close, 9)
+float e15 = pyEma(close, 15)
+float gap = (e9 - e15) / tick
+
+// ---------- Scan (trend_trade) ----------
+int status = 0
+int side = 0
+float entry = na
+float entry2 = na
+float stop = na
+float target1 = na
+float target2 = na
+float riskTicks = na
+float riskUsd = na
+float barTime = na
+
+if barstate.isconfirmed and bar_index >= 200 + slopeBars and not na(atr5) and math.abs(gap) <= maxGap and gap != 0
+    bool touched = false
+    if gap > 0 and e9 > e9[slopeBars] and e15 > e15[slopeBars] and close > e15
+        side := 1
+        touched := low <= e9
+    else if gap < 0 and e9 < e9[slopeBars] and e15 < e15[slopeBars] and close < e15
+        side := -1
+        touched := high >= e9
+    if side != 0
+        float rawStop = e15 - side * atrStopMult * atr5
+        [e, s, g1, g2, rk, usd] = makeSignal(side, e9, rawStop, tg1, tg2, tick, dec, tickValue)
+        status := touched ? 2 : 3
+        entry := e
+        entry2 := rt(e15, tick, dec)
+        stop := s
+        target1 := g1
+        target2 := g2
+        riskTicks := rk
+        riskUsd := usd
+        barTime := time
+
+// ---------- Plots named like the Python Signal fields ----------
+plot(status, "status", display=display.data_window)
+plot(side, "side", display=display.data_window)
+plot(entry, "entry", color=color.aqua, style=plot.style_circles, linewidth=2, display=display.pane + display.data_window)
+plot(entry2, "entry2", color=color.blue, style=plot.style_circles, linewidth=2, display=display.pane + display.data_window)
+plot(stop, "stop", color=color.red, style=plot.style_cross, display=display.pane + display.data_window)
+plot(target1, "target1", color=color.lime, style=plot.style_circles, display=display.pane + display.data_window)
+plot(target2, "target2", color=color.lime, style=plot.style_circles, display=display.data_window)
+plot(riskTicks, "risk_ticks", display=display.data_window)
+plot(riskUsd, "risk_usd", display=display.data_window)
+plot(barTime, "bar_time_utc", display=display.data_window)
+plot(e9, "ema9", color=color.new(color.orange, 40), display=display.pane + display.data_window)
+plot(e15, "ema15", color=color.new(color.purple, 40), display=display.pane + display.data_window)
+plot(gap, "gap_ticks", display=display.data_window)
+
+plotshape(status == 2 and side == 1, "Long AT LEVEL", shape.triangleup, location.belowbar, color=color.green, size=size.small, text="TREND L", display=display.pane)
+plotshape(status == 2 and side == -1, "Short AT LEVEL", shape.triangledown, location.abovebar, color=color.red, size=size.small, text="TREND S", display=display.pane)
+
+// ---------- Alerts: new (status, bar_time) keys per side ----------
+var float lastKeyL = 0.0
+var float lastKeyS = 0.0
+float key = status > 0 ? status * 1e13 + barTime : 0.0
+bool newL = status > 0 and side == 1 and key != lastKeyL
+bool newS = status > 0 and side == -1 and key != lastKeyS
+if status > 0 and side == 1
+    lastKeyL := key
+if status > 0 and side == -1
+    lastKeyS := key
+alertcondition(newL and status == 2, "Trend long AT LEVEL", 'Futures scalp Trend: long AT LEVEL on {{ticker}}, limit at 9 EMA {{plot("entry")}} then 15 EMA {{plot("entry2")}}.')
+alertcondition(newS and status == 2, "Trend short AT LEVEL", 'Futures scalp Trend: short AT LEVEL on {{ticker}}, limit at 9 EMA {{plot("entry")}} then 15 EMA {{plot("entry2")}}.')
+alertcondition(newL and status == 3, "Trend long ARMED", 'Futures scalp Trend: long ARMED on {{ticker}}, limit at 9 EMA {{plot("entry")}} then 15 EMA {{plot("entry2")}}.')
+alertcondition(newS and status == 3, "Trend short ARMED", 'Futures scalp Trend: short ARMED on {{ticker}}, limit at 9 EMA {{plot("entry")}} then 15 EMA {{plot("entry2")}}.')
+
+// ---------- Panel: last confirmed scan ----------
+var string panelText = "No scan yet"
+if barstate.isconfirmed and (barstate.islastconfirmedhistory or barstate.isrealtime)
+    string row = status == 0 ? "no setup" : statusName(status) + "  " + (side == 1 ? "long" : "short") + "  Limit  entry " + fmtPx(entry) + " / " + fmtPx(entry2) + "  stop " + fmtPx(stop) + "  targets " + fmtPx(target1) + (na(target2) ? "" : ", " + fmtPx(target2)) + "  risk " + fmtPx(riskTicks) + "t $" + fmtPx(riskUsd) + "  bar " + str.format_time(time, "yyyy-MM-dd HH:mm", "UTC") + "Z\n9/15 gap " + str.tostring(math.abs(gap), "#") + " ticks (max " + str.tostring(maxGap) + "); 9 EMA lot has no stop and trails; stop shown is for the 15 EMA lot"
+    panelText := "Trend " + root + "\n" + row
+var table panel = table.new(position.top_right, 1, 1, bgcolor=color.new(color.black, 15))
+if barstate.islast
+    table.cell(panel, 0, 0, panelText, text_color=color.white, text_size=size.small, text_halign=text.align_left)

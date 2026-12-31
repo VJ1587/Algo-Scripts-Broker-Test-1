@@ -1,0 +1,360 @@
+//@version=6
+// =============================================================================
+// Futures Scalp: Far From Moving Average (FFMA)  (Pine v6 indicator; signals only, no orders)
+// Python source : futures_scalp_scanner.py  ffma_trade(), rsi(), resample_5m(), completed()
+//                 SCALP_CODE_VERSION 0.1.0
+// Config        : scalp_config.yaml  version scalp-cfg-0.3.0 (product profiles)
+//                 (setups.ffma, instruments, indicators.rsi_len)
+// MQL5          : mt5/Scripts/Futures_Scalp_FFMA.mq5 (generated from mt5/templates/scalp/FFMA.mql)
+// STATUS        : UNVERIFIED IN TRADINGVIEW. Written without a Pine compiler or runtime.
+//                 Compile in the Pine Editor and compare against Python output before use.
+// -----------------------------------------------------------------------------
+// Chart: 1-MINUTE, continuous front month (ES1!, NQ1!, CL1!, GC1!), back-adjustment off, full
+//   electronic session (Python: tvDatafeed fut_contract=1).
+// Evaluation model: every confirmed 1-minute chart bar is one Python scan with asof = that bar's
+//   close (open + 60 s). The 1m frame ends at the current chart bar. Nothing is computed from a
+//   forming bar: all scan code and all 5m bucket updates run only when barstate.isconfirmed.
+// Multi-timeframe method: explicit bucketing, not request.security. Each 1m bar goes to the
+//   5-minute bucket floor(open_time / 5 min) counted from the Unix epoch, which is Python's
+//   resample_5m(origin="epoch", label="left", closed="left"): open = first, high = max, low = min,
+//   close = last; buckets with no 1m bars do not exist. A bucket becomes a completed 5m bar when
+//   asof reaches its end (bucket open + 5 min <= asof), which is Python's completed() rule; if the
+//   bucket's last minute is missing, it completes on the next bucket's first bar, still before
+//   that bar is scanned. Reason for bucketing: request.security with lookahead_off returns the
+//   forming 5m bar on realtime bars and needs a one-bar offset to stay causal, which makes the
+//   5m bar appear either late or early relative to Python's asof rule. Bucketing reproduces the
+//   rule exactly on every bar. When every 1m bar exists, the buckets equal TradingView's native
+//   5m bars that Python fetches in live mode.
+// Session / timezone: this setup uses no session boundary (5m buckets are epoch-aligned UTC).
+// Indicators (on completed 5m buckets): EMA alpha 2/(n+1) seeded with the mean of the first n
+//   closes (scanner.ema); RSI Wilder seeded with the mean of the first n changes (rsi()).
+//   Seeds are sequential sums (numpy mean is pairwise).
+// Rule: scan the last signal_bars completed 5m bars, newest first; short when RSI >= rsi_short
+//   and close - ref EMA >= min_dist_ticks x tick, long when RSI <= rsi_long and ref EMA - close >=
+//   that distance (short is tested first on each bar). Invalid when any later 5m bar reached the
+//   ref EMA. Stop one tick beyond the RSI bar. Then the first 1m bar opening at or after the RSI
+//   bar's close that closes toward the EMA (close beyond the previous 1m close and its own open):
+//   TRIGGERED (market, entry = that 1m close, bar_time = that 1m bar) when it is one of the last
+//   fresh_1m_bars 1m bars, nothing when older (missed). No turn yet: WATCH, entry = latest 5m
+//   close, bar_time = the RSI 5m bar.
+// Rounding: Instrument.rt() half-even to the rule tick then decimals; risk_ticks / risk_usd
+//   half-even at 1 and 2 decimals.
+// Output fields: status (1 TRIGGERED, 4 WATCH, 0 none), side (+1/-1), entry, stop, target1,
+//   target2, risk_ticks, risk_usd, bar_time_utc; rsi_5m and ref_ema_5m of the last completed bucket.
+// Alerts: per side and status, fired when the (status, bar_time) key is new, like the Python
+//   --loop "seen" set (a TRIGGERED row repeats with the same bar_time while it stays fresh and
+//   alerts once). WATCH alerts are extra (Python toasts only TRIGGERED).
+// Not reproduced: the 600 x 1m / 1,200 x 5m fetch windows (Python seeds EMA/RSI at the window
+//   start; Pine at the first bucket of the chart), bar-count and stale-feed warnings, CSV / JSON
+//   output, toasts, loop. Python live mode reads native 5m bars; if the 1m feed misses a minute
+//   that the 5m feed has, the bucket OHLC can differ.
+// =============================================================================
+indicator("Futures Scalp FFMA", shorttitle="FS FFMA", overlay=true, max_bars_back=500)
+
+// ---------- Inputs: product profile (scalp_config.yaml instruments) ----------
+string G_PROD = "Product profile (instruments)"
+string productIn = input.string("Auto", "Product", options=["Auto", "ES", "NQ", "CL", "GC", "HG", "MES", "MNQ", "MCL", "MGC", "MHG", "XTIUSD", "XAUUSD", "XCUUSD"], group=G_PROD, tooltip="Auto uses the chart root. scalp-cfg-0.3.0 rule families: XTIUSD (OANDA WTICOUSD) = CL, XAUUSD = GC, XCUUSD and HG = CL rules with the copper tick. Micros (MES, MNQ, MCL, MGC, MHG) use the parent rules and tick_value / 10. CFD risk_usd is for a futures-sized position (1,000 bbl, 100 oz, 25,000 lb), as in Python.")
+float tickES = input.float(0.25, "tick ES", inline="tick1", group=G_PROD)
+float tickNQ = input.float(0.25, "NQ", inline="tick1", group=G_PROD)
+float tickCL = input.float(0.01, "tick CL", inline="tick2", group=G_PROD)
+float tickGC = input.float(0.10, "GC", inline="tick2", group=G_PROD)
+float tvES = input.float(12.50, "tick_value ES", inline="tv1", group=G_PROD)
+float tvNQ = input.float(5.00, "NQ", inline="tv1", group=G_PROD)
+float tvCL = input.float(10.00, "tick_value CL", inline="tv2", group=G_PROD)
+float tvGC = input.float(10.00, "GC", inline="tv2", group=G_PROD)
+float tickCU = input.float(0.0005, "tick HG / XCUUSD", inline="tick3", group=G_PROD)
+float tvCU = input.float(12.50, "tick_value", inline="tick3", group=G_PROD)
+
+// ---------- Inputs: indicators ----------
+string G_IND = "indicators"
+int rsiLen = input.int(14, "rsi_len", minval=1, group=G_IND)
+
+// ---------- Inputs: setups.ffma ----------
+string G_SET = "setups.ffma"
+int refEma = input.int(9, "ref_ema", options=[9, 15, 30, 65, 200], group=G_SET)
+int distES = input.int(40, "min_dist_ticks ES", inline="ds1", group=G_SET)
+int distNQ = input.int(160, "NQ", inline="ds1", group=G_SET)
+int distCL = input.int(25, "min_dist_ticks CL", inline="ds2", group=G_SET)
+int distGC = input.int(20, "GC", inline="ds2", group=G_SET)
+float rsiShort = input.float(80.0, "rsi_short", group=G_SET)
+float rsiLong = input.float(20.0, "rsi_long", group=G_SET)
+int signalBars = input.int(3, "signal_bars", minval=1, group=G_SET)
+int freshBars = input.int(2, "fresh_1m_bars", minval=1, group=G_SET)
+int tg1ES = input.int(8, "targets_ticks ES", inline="tgES", group=G_SET, tooltip="Second value 0 = no second target")
+int tg2ES = input.int(12, "", inline="tgES", group=G_SET)
+int tg1NQ = input.int(20, "targets_ticks NQ", inline="tgNQ", group=G_SET)
+int tg2NQ = input.int(40, "", inline="tgNQ", group=G_SET)
+int tg1CL = input.int(10, "targets_ticks CL", inline="tgCL", group=G_SET)
+int tg2CL = input.int(0, "", inline="tgCL", group=G_SET)
+int tg1GC = input.int(10, "targets_ticks GC", inline="tgGC", group=G_SET)
+int tg2GC = input.int(0, "", inline="tgGC", group=G_SET)
+
+// ---------- Helpers mirroring Python ----------
+roundHalfEven(float x) =>
+    float f = math.floor(x)
+    float diff = x - f
+    diff > 0.5 ? f + 1 : diff < 0.5 ? f : f % 2 == 0 ? f : f + 1
+
+pyRound(float x, int nd) =>
+    float p = math.pow(10, nd)
+    roundHalfEven(x * p) / p
+
+tickDecimals(float tk) =>
+    int d = 0
+    while d < 10 and math.abs(tk * math.pow(10, d) - math.round(tk * math.pow(10, d))) > 1e-9
+        d += 1
+    d
+
+rt(float px, float tk, int dec) =>
+    pyRound(roundHalfEven(px / tk) * tk, dec)
+
+makeSignal(int sgn, float entry, float stop, float t1, float t2, float tk, int dec, float tv) =>
+    float e = rt(entry, tk, dec)
+    float s = na(stop) ? na : rt(stop, tk, dec)
+    float g1 = na(t1) ? na : rt(e + sgn * t1 * tk, tk, dec)
+    float g2 = na(t2) ? na : rt(e + sgn * t2 * tk, tk, dec)
+    float risk = na(s) ? na : pyRound(math.abs(e - s) / tk, 1)
+    float usd = na(risk) ? na : pyRound(risk * tv, 2)
+    [e, s, g1, g2, risk, usd]
+
+pick(string p, float es, float nq, float cl, float gc) =>
+    p == "ES" ? es : p == "NQ" ? nq : p == "CL" ? cl : gc
+
+statusName(int s) =>
+    s == 1 ? "TRIGGERED" : s == 2 ? "AT LEVEL" : s == 3 ? "ARMED" : s == 4 ? "WATCH" : ""
+
+fmtPx(float x) =>
+    na(x) ? "" : str.tostring(x)
+
+// ---------- Completed 5m bars built from 1m buckets ----------
+type Bars5
+    array<int> t
+    array<float> h
+    array<float> l
+    array<float> c
+    array<float> eRef
+    array<float> au
+    array<float> ad
+    array<float> rsi
+
+// scanner.ema() step on an array: seed at size n with the mean of the first n values.
+emaPush(array<float> src, array<float> out, int n) =>
+    int sz = array.size(src)
+    float v = na
+    if sz == n
+        float acc = 0.0
+        for i = 0 to n - 1
+            acc += array.get(src, i)
+        v := acc / n
+    else if sz > n
+        float a = 2.0 / (n + 1)
+        v := a * array.get(src, sz - 1) + (1 - a) * array.get(out, sz - 2)
+    array.push(out, v)
+
+// rsi() step on an array: Wilder, seeded with the mean of the first n changes.
+rsiPush(array<float> src, array<float> au, array<float> ad, array<float> out, int n) =>
+    int t = array.size(src) - 1
+    float u = na
+    float dn = na
+    float r = na
+    if t == n
+        float sumUp = 0.0
+        float sumDn = 0.0
+        for i = 1 to n
+            float d = array.get(src, i) - array.get(src, i - 1)
+            sumUp += math.max(d, 0)
+            sumDn += math.max(-d, 0)
+        u := sumUp / n
+        dn := sumDn / n
+    else if t > n
+        float d2 = array.get(src, t) - array.get(src, t - 1)
+        u := ((n - 1) * array.get(au, t - 1) + math.max(d2, 0)) / n
+        dn := ((n - 1) * array.get(ad, t - 1) + math.max(-d2, 0)) / n
+    if t >= n
+        r := dn == 0 ? 100.0 : 100 - 100 / (1 + u / dn)
+    array.push(au, u)
+    array.push(ad, dn)
+    array.push(out, r)
+
+finalize5(Bars5 b, int t, float h, float l, float c, int refLen, int rsiN) =>
+    array.push(b.t, t)
+    array.push(b.h, h)
+    array.push(b.l, l)
+    array.push(b.c, c)
+    emaPush(b.c, b.eRef, refLen)
+    rsiPush(b.c, b.au, b.ad, b.rsi, rsiN)
+
+// ---------- Product profile and chart checks ----------
+// scalp-cfg-0.3.0: OANDA CFDs and HG take the futures rule family (XTIUSD = CL, XAUUSD = GC, XCUUSD and HG = CL
+// with the copper tick); micro roots take the parent rules with tick_value / 10.
+string rootIn = productIn == "Auto" ? syminfo.root : productIn
+string root = rootIn == "WTICOUSD" ? "XTIUSD" : rootIn
+bool isMicro = root == "MES" or root == "MNQ" or root == "MCL" or root == "MGC" or root == "MHG"
+string prod = isMicro ? str.substring(root, 1) : root
+bool isCopper = prod == "HG" or prod == "XCUUSD"
+string fam = prod == "XTIUSD" or isCopper ? "CL" : prod == "XAUUSD" ? "GC" : prod
+if fam != "ES" and fam != "NQ" and fam != "CL" and fam != "GC"
+    runtime.error("Product profile: chart root " + syminfo.root + " is not ES, NQ, CL, GC, HG, their micros, XTIUSD (WTICOUSD), XAUUSD or XCUUSD. Pick the product in the inputs.")
+if timeframe.in_seconds() != 60
+    runtime.error("Use a 1-minute chart: ffma_trade() reads completed 1m bars and builds 5m bars from them.")
+float tick = isCopper ? tickCU : pick(fam, tickES, tickNQ, tickCL, tickGC)
+float tickValue = (isCopper ? tvCU : pick(fam, tvES, tvNQ, tvCL, tvGC)) * (isMicro ? 0.1 : 1.0)
+int dec = tickDecimals(tick)
+float minDistTicks = pick(fam, distES, distNQ, distCL, distGC)
+float tg1 = pick(fam, tg1ES, tg1NQ, tg1CL, tg1GC)
+float tg2raw = pick(fam, tg2ES, tg2NQ, tg2CL, tg2GC)
+float tg2 = tg2raw > 0 ? tg2raw : na
+
+var Bars5 b5 = Bars5.new(array.new<int>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>())
+var int bkt = na
+var float bH = na
+var float bL = na
+var float bC = na
+var bool bDone = false
+int bOpen = math.floor(time / 300000) * 300000
+int asof = time + 60000
+
+// ---------- Scan (ffma_trade) ----------
+int status = 0
+int side = 0
+float entry = na
+float stop = na
+float target1 = na
+float target2 = na
+float riskTicks = na
+float riskUsd = na
+float barTime = na
+string noteTxt = ""
+
+if barstate.isconfirmed
+    // 1) bucket this 1m bar; complete every bucket whose end <= asof
+    if na(bkt) or bOpen != bkt
+        if not na(bkt) and not bDone
+            finalize5(b5, bkt, bH, bL, bC, refEma, rsiLen)
+        bkt := bOpen
+        bH := high
+        bL := low
+        bC := close
+        bDone := false
+    else
+        bH := math.max(bH, high)
+        bL := math.min(bL, low)
+        bC := close
+    if bOpen + 300000 <= asof and not bDone
+        finalize5(b5, bkt, bH, bL, bC, refEma, rsiLen)
+        bDone := true
+    // 2) scan with the completed 5m bars and the 1m bars up to this one
+    int k = array.size(b5.c) - 1
+    if k >= 30 and bar_index >= 5
+        float thr = minDistTicks * tick
+        int sIdx = -1
+        int sd = 0
+        int s = k
+        int lowS = math.max(k - signalBars, 0)
+        while s > lowS
+            float rs = array.get(b5.rsi, s)
+            float cs = array.get(b5.c, s)
+            float rf = array.get(b5.eRef, s)
+            if rs >= rsiShort and cs - rf >= thr
+                sIdx := s
+                sd := -1
+                break
+            if rs <= rsiLong and rf - cs >= thr
+                sIdx := s
+                sd := 1
+                break
+            s -= 1
+        if sIdx >= 0
+            // Invalid once a later 5m bar has already reached the EMA
+            bool invalid = false
+            int i5 = sIdx + 1
+            while i5 <= k
+                if sd == -1 ? array.get(b5.l, i5) <= array.get(b5.eRef, i5) : array.get(b5.h, i5) >= array.get(b5.eRef, i5)
+                    invalid := true
+                i5 += 1
+            if not invalid
+                float stopRaw = sd == 1 ? array.get(b5.l, sIdx) - tick : array.get(b5.h, sIdx) + tick
+                int sigEnd = array.get(b5.t, sIdx) + 300000
+                // 1m bars opening at or after the RSI bar's close (newest first count)
+                int nAfter = 0
+                while nAfter <= bar_index and time[nAfter] >= sigEnd
+                    nAfter += 1
+                int turnOff = -1
+                int o = nAfter - 1
+                while o >= 0
+                    if bar_index - o > 0
+                        bool turned = sd == -1 ? (close[o] < close[o + 1] and close[o] < open[o]) : (close[o] > close[o + 1] and close[o] > open[o])
+                        if turned
+                            turnOff := o
+                            break
+                    o -= 1
+                string noteBase = "5m RSI " + str.tostring(array.get(b5.rsi, sIdx), "#") + ", " + str.tostring(math.abs(array.get(b5.c, sIdx) - array.get(b5.eRef, sIdx)) / tick, "#") + " ticks from " + str.tostring(refEma) + " EMA"
+                if turnOff >= 0
+                    if turnOff < freshBars
+                        [e1, s1, g11, g21, r1, u1] = makeSignal(sd, close[turnOff], stopRaw, tg1, tg2, tick, dec, tickValue)
+                        status := 1
+                        side := sd
+                        entry := e1
+                        stop := s1
+                        target1 := g11
+                        target2 := g21
+                        riskTicks := r1
+                        riskUsd := u1
+                        barTime := time[turnOff]
+                        noteTxt := noteBase + "; 1m turned"
+                else
+                    [e2, s2, g12, g22, r2, u2] = makeSignal(sd, array.get(b5.c, k), stopRaw, tg1, tg2, tick, dec, tickValue)
+                    status := 4
+                    side := sd
+                    entry := e2
+                    stop := s2
+                    target1 := g12
+                    target2 := g22
+                    riskTicks := r2
+                    riskUsd := u2
+                    barTime := array.get(b5.t, sIdx)
+                    noteTxt := noteBase + "; wait for the 1m turn toward the EMAs"
+
+int nb5 = array.size(b5.c)
+float rsi5Last = nb5 > 0 ? array.get(b5.rsi, nb5 - 1) : na
+float ref5Last = nb5 > 0 ? array.get(b5.eRef, nb5 - 1) : na
+
+// ---------- Plots named like the Python Signal fields ----------
+plot(status, "status", display=display.data_window)
+plot(side, "side", display=display.data_window)
+plot(entry, "entry", color=color.aqua, style=plot.style_circles, linewidth=2, display=display.pane + display.data_window)
+plot(stop, "stop", color=color.red, style=plot.style_cross, display=display.pane + display.data_window)
+plot(target1, "target1", color=color.lime, style=plot.style_circles, display=display.data_window)
+plot(target2, "target2", display=display.data_window)
+plot(riskTicks, "risk_ticks", display=display.data_window)
+plot(riskUsd, "risk_usd", display=display.data_window)
+plot(barTime, "bar_time_utc", display=display.data_window)
+plot(rsi5Last, "rsi_5m", display=display.data_window)
+plot(ref5Last, "ref_ema_5m", color=color.new(color.orange, 30), style=plot.style_stepline, display=display.pane + display.data_window)
+
+plotshape(status == 1 and side == 1, "Long TRIGGERED", shape.triangleup, location.belowbar, color=color.green, size=size.small, text="FFMA L", display=display.pane)
+plotshape(status == 1 and side == -1, "Short TRIGGERED", shape.triangledown, location.abovebar, color=color.red, size=size.small, text="FFMA S", display=display.pane)
+
+// ---------- Alerts: new (status, bar_time) keys per side ----------
+var float lastKeyL = 0.0
+var float lastKeyS = 0.0
+float key = status > 0 ? status * 1e13 + barTime : 0.0
+bool newL = status > 0 and side == 1 and key != lastKeyL
+bool newS = status > 0 and side == -1 and key != lastKeyS
+if status > 0 and side == 1
+    lastKeyL := key
+if status > 0 and side == -1
+    lastKeyS := key
+alertcondition(newL and status == 1, "FFMA long TRIGGERED", 'Futures scalp FFMA: long TRIGGERED on {{ticker}}, market near {{plot("entry")}}, stop {{plot("stop")}}.')
+alertcondition(newS and status == 1, "FFMA short TRIGGERED", 'Futures scalp FFMA: short TRIGGERED on {{ticker}}, market near {{plot("entry")}}, stop {{plot("stop")}}.')
+alertcondition(newL and status == 4, "FFMA long WATCH", 'Futures scalp FFMA: long WATCH on {{ticker}}; 5m RSI extreme in, wait for the 1m turn.')
+alertcondition(newS and status == 4, "FFMA short WATCH", 'Futures scalp FFMA: short WATCH on {{ticker}}; 5m RSI extreme in, wait for the 1m turn.')
+
+// ---------- Panel: last confirmed scan ----------
+var string panelText = "No scan yet"
+if barstate.isconfirmed and (barstate.islastconfirmedhistory or barstate.isrealtime)
+    string row = status == 0 ? "no setup" : statusName(status) + "  " + (side == 1 ? "long" : "short") + "  Market  entry " + fmtPx(entry) + "  stop " + fmtPx(stop) + "  targets " + fmtPx(target1) + (na(target2) ? "" : ", " + fmtPx(target2)) + "  risk " + fmtPx(riskTicks) + "t $" + fmtPx(riskUsd) + "  bar " + str.format_time(int(barTime), "yyyy-MM-dd HH:mm", "UTC") + "Z\n" + noteTxt
+    panelText := "FFMA " + root + "  (" + str.tostring(nb5) + " completed 5m buckets)\n" + row
+var table panel = table.new(position.top_right, 1, 1, bgcolor=color.new(color.black, 15))
+if barstate.islast
+    table.cell(panel, 0, 0, panelText, text_color=color.white, text_size=size.small, text_halign=text.align_left)

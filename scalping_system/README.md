@@ -19,6 +19,9 @@ completed**. See `docs/VALIDATION_REPORT.md` for commands, captured results and
 remaining limitations. Only synthetic inputs were used; real-data performance
 validation and verification of live instrument metadata remain pending.
 
+2026-11-08: strategy `double` 1.1 uses msema-1 swings (see `CHANGELOG.md`); the suite now has
+129 tests (all passed, run with `PYTHONPATH=src`). The validation report above describes 1.0.
+
 To rebuild the delivery after editing source or documentation, run
 `python tools/package_delivery.py` from this directory. Repository changes should
 include source/configuration/docs/tests and the frozen baseline, while following

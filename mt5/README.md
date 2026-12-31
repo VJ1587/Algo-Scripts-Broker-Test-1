@@ -1,10 +1,14 @@
 # Separate MT5 strategy scripts
 
 23 individual MT5 scripts: 15 technical scanners, seven institutional Python signal readers and the independent Gold / ES scaling strategy converted from this project's `scanner.py`
-(cfg-0.13.0) and the ES/NQ/CL/GC rules in `futures_scalp_scanner.py` (scalp-cfg-0.1.0).
+(cfg-0.13.0) and the ES/NQ/CL/GC/HG rules in `futures_scalp_scanner.py` (scalp-cfg-0.3.0; OANDA CFDs reuse a futures rule family).
 Every file contains one method. The daily/futures scanners are standalone MQL5 calculations.
 The seven ITS methods use their original Python engines and individual read-only MT5 consumers.
 No file combines strategies or submits orders.
+
+Added 2026-10-23: native MQL5 ports of Gold / ES scaling and the five `scalping_system` methods in
+[native/](native/README.md), and Pine v6 versions of the daily scanner, futures scalp and scalping
+methods in [../pine/](../pine/README.md). The 23 scripts above are unchanged. Parity checks are pending.
 
 ## Gold / ES scaling addition (owner Pine v2.8.0)
 
@@ -83,7 +87,8 @@ separate adaptive research package and are outside this daily/futures-scanner co
    respective instruments. FX files validate their canonical pair and major/cross
    class; `InpFXPair` handles unusual broker prefixes/suffixes.
 6. For each `Futures_Scalp_*` file, select **InpProduct**: ES/MES, NQ/MNQ,
-   CL/MCL or GC/MGC. The script refuses to scan until this is selected. Use
+   CL/MCL, GC/MGC, HG/MHG, XTIUSD (= CL rules), XAUUSD (= GC rules) or XCUUSD
+   (= HG rules). The script refuses to scan until this is selected. Use
    **ES/MES for S&P futures**, regardless of a broker's contract-specific symbol name.
 7. Read signals in **Toolbox > Experts** and the per-strategy CSV in
    `MQL5/Files/`. The CSV filename includes both strategy and symbol. Each run
@@ -196,7 +201,7 @@ Remove the old `Gold_Scalp_*` copies from your MT5 Scripts folder when installin
 these replacements so there is no confusion. The daily `Daily_Gold_A/B` names are
 correct and remain separate daily position methods.
 
-The original Python `futures_scalp_scanner.py` already supports ES, NQ, CL and GC:
+The original Python `futures_scalp_scanner.py` supports ES, NQ, CL, GC, HG, XTIUSD, XAUUSD and XCUUSD:
 `python futures_scalp_scanner.py --symbols ES --setups momo` selects S&P MOMO alone.
 The owner supplied the Gold / ES scaling Pine v2.8.0; its independent Python/MT5
 bridge is now included. The separate key-level/Fibonacci conversion remains

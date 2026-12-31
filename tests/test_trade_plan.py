@@ -149,3 +149,62 @@ def test_trade_plan_for_trend_pullback_targets_fib_extension():
     assert p["trade_type"] == "Trend pullback"
     assert p["tp1"] == pytest.approx(1.1100) and p["tp1_source"] == "Fib -27%"
     assert p["rr"] == 2.33 and p["rr_grade"] == "B"
+
+
+# --------------------------------------------------------------- cfg-0.19.0 R:R caution and split entry
+def test_rr_caution_is_a_flag_not_a_block():
+    assert tp.rr_caution(2.7) and not tp.rr_caution(3.0) and not tp.rr_caution(None)
+
+
+def test_split_entry_rr_per_leg_matches_the_fib_arithmetic():
+    a, b = 1.1000, 1.1200                       # 200 pip long impulse
+    stop = b - 0.786 * (b - a)
+    tp1 = b + 0.27 * (b - a)
+    lad = tp.ladder("long", a, b, stop, tp1, ref_price=1.1110)   # below 38.2 (1.11236), above 50
+    rr = {leg["level"]: leg["rr"] for leg in lad["legs"]}
+    assert rr == {"38.2": pytest.approx(1.61, abs=0.01), "50.0": pytest.approx(2.69, abs=0.01),
+                  "61.8": pytest.approx(5.29, abs=0.01)}
+    assert [leg["share"] for leg in lad["legs"]] == [pytest.approx(1 / 6, abs=1e-3), pytest.approx(1 / 3, abs=1e-3), 0.5]
+    assert [leg["rr_caution"] for leg in lad["legs"]] == [True, True, False]
+    assert lad["legs"][0]["status"] == "level reached" and lad["legs"][2]["status"] == "limit waiting"
+    assert lad["blended_rr"] == pytest.approx(3.28, abs=0.01) and not lad["blended_caution"]   # all three legs filled
+
+
+def test_min_risk_skips_a_stop_too_close_to_entry_gc_case():
+    # [cfg-0.23.0] GC short 2026-12-10: ref 3804.4, $2 range to 3806.4, Fib 78.6 at 3810.3 + $1 buffer = 3811.3,
+    # risk 6.9 -> R:R 59. With min_risk 30 (0.5 x Daily ATR ~60) the 78.6 is skipped and the swing stop is used.
+    stops = [("Fib 78.6%", 3810.3046), ("D swing", 3854.4)]
+    targets = [("Fib -27%", 3397.303)]
+    old = tp.build("short", 3804.4, 2.0, 1.0, stops, targets, tp_rule="first")
+    assert old["stop_source"] == "Fib 78.6%" and old["rr"] > 50
+    p = tp.build("short", 3804.4, 2.0, 1.0, stops, targets, tp_rule="first", min_risk=30.0)
+    assert p["stop_source"] == "D swing" and p["stop"] == pytest.approx(3855.4)
+    assert p["risk"] == pytest.approx(51.0) and p["rr"] == pytest.approx(round(407.097 / 51.0, 2))
+    assert "too tight" in p["note"] and "Fib 78.6%" in p["note"]
+
+
+def test_min_risk_with_no_wide_enough_stop_is_not_a_trade():
+    p = tp.build("short", 3804.4, 2.0, 1.0, [("Fib 78.6%", 3810.3046), ("D swing", None)],
+                 [("Fib -27%", 3397.303)], min_risk=30.0)
+    assert p["stop"] is None and p["rr"] is None and p["rr_grade"] == ""
+    assert p["note"] == "structural stop too close to entry (Fib 78.6%): not a trade"
+
+
+def test_min_risk_zero_keeps_the_old_behaviour():
+    stops, targets = [("Fib 78.6%", 3810.3046)], [("Fib -27%", 3397.303)]
+    assert tp.build("short", 3804.4, 2.0, 1.0, stops, targets) == tp.build("short", 3804.4, 2.0, 1.0, stops, targets, min_risk=0.0)
+
+
+def test_ladder_leg_with_stop_too_close_gets_no_rr():
+    # long A 1.0000 B 1.1000, stop 1.0200, TP1 1.1270; 61.8 leg at 1.03820 has risk 0.0182, 38.2 leg 0.0418
+    lad = tp.ladder("long", 1.0, 1.1, 1.02, 1.127, 1.05, min_risk=0.02)
+    rr = {g["level"]: g["rr"] for g in lad["legs"]}
+    assert rr["61.8"] is None and rr["38.2"] is not None and rr["50.0"] is not None
+    assert [g for g in lad["legs"] if g["level"] == "61.8"][0]["note"] == "stop too close"
+    assert lad["blended_rr"] == pytest.approx(round((1 * (1.127 - 1.0618) + 2 * (1.127 - 1.05)) /
+                                                    (1 * (1.0618 - 1.02) + 2 * (1.05 - 1.02)), 2))
+
+
+def test_config_has_min_stop_atr():
+    assert CFG["trade_plan"]["min_stop_atr"] == 0.5
+    assert CFG["fib_confluence"]["min_stop_atr"] == 0.5

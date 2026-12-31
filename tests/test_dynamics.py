@@ -69,7 +69,7 @@ def test_pr_rank_and_bands():
 
 
 # --------------------------------------------------------------- S1 swings
-def test_s1_constructed_series_one_swing_high_at_right_bar():   # Section 8 test 3
+def test_s1_constructed_series_one_swing_high_at_right_bar():   # Section 8 test 3, main structure (msema-1)
     rise = [100 + 0.2 * i for i in range(21)]              # bar 20 is the peak close (high = peak + 0.5)
     peak = rise[-1]
     closes = rise + [peak - 0.8, peak - 1.6] + [peak - 1.6] * 10
@@ -78,30 +78,24 @@ def test_s1_constructed_series_one_swing_high_at_right_bar():   # Section 8 test
     df = unit_range_bars(closes, highs, lows)
     a = dy.atr(df, 14)
     assert np.allclose(a[14:], 1.0)
-    sw = dy.vol_swings(df["high"].values, df["low"].values, df["close"].values, a, theta=1.5)
-    highs_found = [s for s in sw if s.kind == "H"]
-    assert len(highs_found) == 1
-    s = highs_found[0]
-    assert s.k == 20 and s.confirm == 22 and s.price == pytest.approx(peak + 0.5)
-    assert [x.kind for x in sw] == ["L", "H"]            # the opening rise confirms the first swing low
+    sw = dy.main_swings(df["high"].values, df["low"].values, df["close"].values, 0.01, DCFG["structure"])
+    # main = 4 bars each side, confirmed by a 1.5 x ATR (1.5) move away: known at bar 24, the fourth bar after
+    assert [(s.kind, s.k, s.confirm) for s in sw] == [("H", 20, 24)]
+    assert sw[0].price == pytest.approx(peak + 0.5)
 
 
-def test_s1_never_early_and_never_moves():                       # Section 8 test 2
+def test_s1_never_early_and_never_moves():                       # Section 8 test 2, main structure (msema-1)
     df = walk(600, seed=3)
     h, l, c = df["high"].values, df["low"].values, df["close"].values
-    a = dy.atr(df, 14)
-    full = dy.vol_swings(h, l, c, a, 1.5)
-    assert len(full) > 10 and all(s.confirm >= s.k + 2 for s in full)
-    for s in full[:8]:
-        before = dy.vol_swings(h[:s.confirm], l[:s.confirm], c[:s.confirm], a[:s.confirm], 1.5)
-        assert (s.kind, s.k) not in [(x.kind, x.k) for x in before]          # not emitted before its confirming close
-        at = dy.vol_swings(h[:s.confirm + 1], l[:s.confirm + 1], c[:s.confirm + 1], a[:s.confirm + 1], 1.5)
-        assert (s.kind, s.k, s.price, s.confirm) == (at[-1].kind, at[-1].k, at[-1].price, at[-1].confirm)
-    n = 400
-    part = dy.vol_swings(h[:n], l[:n], c[:n], a[:n], 1.5)
-    assert part == [s for s in full if s.confirm < n]                         # appending bars never moves a swing
+    stc = DCFG["structure"]
+    events = dy.main_swing_events(h, l, c, 0.00001, stc)
+    assert len(events) > 10 and all(s.confirm >= s.k + 4 for s in events)
+    for n in (200, 400):
+        assert dy.main_swing_events(h[:n], l[:n], c[:n], 0.00001, stc) == [s for s in events if s.confirm < n]
+    full = dy.main_swings(h, l, c, 0.00001, stc)
     kinds = [s.kind for s in full]
     assert all(x != y for x, y in zip(kinds, kinds[1:]))                       # alternate by construction
+    assert full == dy.final_swings(events)
 
 
 def test_theta_clip_and_fallback():
@@ -154,12 +148,14 @@ def _ohlc(closes, freq="4h"):
     return pd.DataFrame({"open": c, "high": c + 0.1, "low": c - 0.1, "close": c}, index=idx)
 
 
-def _seq(df):
-    return sc.alternating_upto(sc.find_pivots(df, 2), len(df) - 1)
+def _seq(df, tick=0.01):
+    """Internal structure swings (the scanner's C3 impulse swings) [STRUCT msema-1]."""
+    return sc.alternating_upto(sc.find_swings(df, CFG, tick, sc.INTERNAL), len(df) - 1)
 
 
 def test_p5_undecided_excluded_then_continued():
-    path = [10.0] * 16 + [11, 12, 13, 12, 11, 10, 11, 12, 13, 14, 15, 14.8, 14.6, 14.7]
+    # [STRUCT msema-1] the pullback after B must be an internal swing: at least 1 x ATR (about 0.7) below B
+    path = [10.0] * 16 + [11, 12, 13, 12, 11, 10, 11, 12, 13, 14, 15, 14.0, 13.6, 13.8]
     df = _ohlc(path)
     icfg = CFG["features"]["impulse"]
     obs = dy.enumerate_impulses(_seq(df), df["close"].values, df["high"].values, df["low"].values, dy.atr(df), df.index, icfg)
@@ -167,7 +163,7 @@ def test_p5_undecided_excluded_then_continued():
     df2 = _ohlc(path + [15.5, 16.0])
     obs = dy.enumerate_impulses(_seq(df2), df2["close"].values, df2["high"].values, df2["low"].values, dy.atr(df2), df2.index, icfg)
     assert len(obs) == 1 and obs[0]["continued"] and obs[0]["direction"] == "long"
-    assert obs[0]["rho_max"] == pytest.approx((15.1 - 14.5) / (15.1 - 9.9))
+    assert obs[0]["rho_max"] == pytest.approx((15.1 - 13.5) / (15.1 - 9.9))
     prof = dy.retracement_profile(obs, [0.382, 0.5, 0.618], [50])
     assert prof["reach"]["0.382"] == pytest.approx(1 / 3) and prof["n_continued"] == 1
 
@@ -175,7 +171,7 @@ def test_p5_undecided_excluded_then_continued():
 def test_p5_reach_monotone_on_random_walk():
     df = walk(3000, seed=11)
     icfg = CFG["features"]["impulse"]
-    obs = dy.enumerate_impulses(_seq(df), df["close"].values, df["high"].values, df["low"].values, dy.atr(df), df.index, icfg)
+    obs = dy.enumerate_impulses(_seq(df, 0.00001), df["close"].values, df["high"].values, df["low"].values, dy.atr(df), df.index, icfg)
     assert len(obs) >= 10
     prof = dy.retracement_profile(obs, [0.382, 0.5, 0.618], [25, 50, 75, 90])
     r = prof["reach"]
@@ -302,7 +298,7 @@ def _instrument_data(sym="EURUSD", n_daily=1300):
         r.zone_half_width, r.c2, r.structure_4h = 0.0015, False, "mixed"
         rows.append(r)
     bars = {sc.TF_D: dfd.iloc[-400:], dy.TF_D_FULL: dfd, sc.TF_4H: df4, sc.TF_2H: df2}
-    return dy.InstrumentData(inst, bars, rows, sc._dynamics_v10_structure(bars, 2))
+    return dy.InstrumentData(inst, bars, rows, sc._dynamics_v10_structure(bars, CFG, inst.tick))
 
 
 def test_weekly_under_150_bars_reports_noisy_mode_unavailable():   # Section 8 test 9
@@ -328,8 +324,8 @@ def test_traits_use_only_bars_completed_at_decision_time():        # Section 8 t
 
     def raw_at(t_daily, t_4h):
         dfd, df4 = d.bars[dy.TF_D_FULL].iloc[:t_daily], d.bars[sc.TF_4H].iloc[:t_4h]
-        seq = hooks.alternating_upto(hooks.find_pivots(df4, 2), len(df4) - 1)
-        sb = {"EURUSD": dy.SymBars("EURUSD", "fx_major", None, None, dfd, df4, seq)}
+        seq = hooks.alternating_upto(hooks.find_swings(df4, CFG, 0.00001, "internal"), len(df4) - 1)
+        sb = {"EURUSD": dy.SymBars("EURUSD", "fx_major", None, None, dfd, df4, seq, 0.00001)}
         return dy.raw_traits(sb, None, ["EURUSD"], icfg, DCFG)[0]["EURUSD"]
 
     early, late = raw_at(1000, 800), raw_at(1300, 1000)
@@ -392,11 +388,11 @@ def test_demo_dynamics_outputs(tmp_path):
     trait_files = list((tmp_path / "on" / "personality").glob("personality_*.json"))
     assert len(trait_files) == 1
     tf = json.loads(trait_files[0].read_text(encoding="utf-8"))
-    assert tf["config_version"] == CFG["config_version"] and len(tf["instruments"]) == 34
+    assert tf["config_version"] == CFG["config_version"] and len(tf["instruments"]) == 37
     assert "natr" in tf["stability"] and tf["bar_counts"]["EURUSD"]["daily"] >= 1250
     assert (tmp_path / "on" / "dynamics_compare.csv").exists()
     cmp_lines = (tmp_path / "on" / "dynamics_compare.csv").read_text(encoding="utf-8").splitlines()
-    assert cmp_lines[0].split(",") == dy.COMPARE_COLUMNS and len(cmp_lines) == 35
+    assert cmp_lines[0].split(",") == dy.COMPARE_COLUMNS and len(cmp_lines) == 38
 
 
 def test_missing_major_makes_context_unavailable_and_scan_completes(tmp_path, monkeypatch):   # Section 8 test 8

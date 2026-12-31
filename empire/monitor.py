@@ -1140,10 +1140,22 @@ def run_daily(ctx: Ctx) -> dict:
     scanners = [load_scanner(sc, ctx.base, ctx.asof) for sc in ctx.cfg.get("scanners", [])]
     # solo indices first so pair checks can use their traits
     order = sorted([s for s, i in ctx.insts.items() if i.profile], key=lambda s: (ctx.insts[s].kind != "solo", s))
+    import sys as _motion_sys
+    from pathlib import Path as _MotionPath
+    _motion_dir = str(_MotionPath(__file__).resolve().parents[6] / "shared")
+    if _motion_dir not in _motion_sys.path:
+        _motion_sys.path.append(_motion_dir)
+    try:
+        from motion_context import context as _motion
+    except ImportError:
+        def _motion(*args):
+            return {"status": "unavailable", "display_only": True, "text": "Motion unavailable"}
     views = {}
     for sym in order:
         try:
             views[sym] = instrument_view(ctx, sym, ev, flips, regime, archive, cot, ev_days)
+            if not getattr(ctx, "demo", False):
+                views[sym]["motion"] = _motion(sym, ctx.asof)
         except Exception as exc:  # noqa: BLE001
             LOG.exception("%s failed", sym)
             views[sym] = {"symbol": sym, "error": f"{type(exc).__name__}: {exc}"}

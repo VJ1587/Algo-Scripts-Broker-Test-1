@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent
 
 def validate():
     manifest = json.loads((ROOT / 'manifest.json').read_text())
-    assert len(manifest) == 23
+    assert len(manifest) == 22
     results = []
     for item in manifest:
         source = ROOT / 'Scripts' / item['file']
@@ -34,12 +34,12 @@ def validate():
                         'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest()})
     summary = {'compiler': 'Installed MetaTrader 5 MetaEditor64',
                'scripts': results, 'source_regression': json.loads((ROOT / 'validation' / 'python_regression.json').read_text()) if (ROOT / 'validation' / 'python_regression.json').exists() else None, 'runtime_parity_tested': False, 'institutional_bridge': json.loads((ROOT.parents[1] / 'institutional_trading_system' / 'mt5' / 'validation' / 'summary.json').read_text()),
-               'broker_runtime_tested': False, 'gold_es_scaling': json.loads((ROOT.parent / 'gold_es_scaling' / 'validation' / 'summary.json').read_text()), 'orders_placed': False,
+               'broker_runtime_tested': False, 'orders_placed': False,
                'futures_profile_regression': json.loads((ROOT / 'validation' / 'futures_profile_regression.json').read_text())}
     (ROOT / 'validation' / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     (ROOT / 'validation' / 'REPORT.md').write_text(
         '# MT5 conversion validation\n\n'
-        'All 23 final standalone scripts compiled with **0 errors and 0 warnings**.\n\n'
+        'All 22 final standalone scripts compiled with **0 errors and 0 warnings**.\n\n'
         'Delivery checks: individual entry points, no external includes, no strategy selector, '
         'no order mutation calls, current nonempty EX5 binaries, current compiler logs, '
         'SHA-256 source/binary hashes.\n\n'
@@ -64,9 +64,6 @@ def validate():
             raise RuntimeError('Package the institutional Python bridge before combined delivery')
         archive.write(bridge_bundle, 'InstitutionalBridge/ITS_S1_S7_Bridge.zip')
         archive.write(institutional / 'README.md', 'InstitutionalBridge/README.md')
-        scaling = ROOT.parent / 'gold_es_scaling'
-        archive.write(scaling / 'Gold_ES_Scaling_Python_MT5.zip', 'GoldESScaling/Gold_ES_Scaling_Python_MT5.zip')
-        archive.write(scaling / 'README.md', 'GoldESScaling/README.md')
         for file in sorted(files):
             archive.write(file, file.relative_to(ROOT).as_posix())
     print(f'Validated {len(results)} scripts: 0 errors, 0 warnings. Bundle: {bundle}')

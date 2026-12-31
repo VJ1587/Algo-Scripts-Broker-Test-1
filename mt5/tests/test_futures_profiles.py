@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location('mt5_builder', ROOT / 'build_scrip
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 CFG = yaml.safe_load((ROOT.parent / 'scalp_config.yaml').read_text())
-PRODUCTS = ('ES', 'NQ', 'CL', 'GC')
+PRODUCTS = builder.RULE_COLUMNS   # ES, NQ, CL, GC, HG; CFDs reuse a column
 
 
 def test_profile_snapshot_matches_entire_source_config():
@@ -43,6 +43,23 @@ def test_generated_each_method_has_source_product_thresholds_and_targets(method)
             assert f'Resolved({name},{args})' in source
     if method == 'ORB_Trend':
         assert 'InpProduct==PRODUCT_ES_MES ? 2.0*f.a[f.k]' in source
+
+
+def test_cfds_reuse_their_futures_rule_family():
+    for settings in CFG['setups'].values():
+        builder.check_cfd_families(settings)          # raises if a CFD value differs from its family
+    for cfd, fam in builder.CFD_FAMILY.items():
+        assert CFG['instruments'][cfd]['tick'] == CFG['instruments'][fam]['tick']
+    source = builder.profile_helpers()
+    for name in ('PRODUCT_HG_MHG', 'PRODUCT_XTIUSD', 'PRODUCT_XAUUSD', 'PRODUCT_XCUUSD'):
+        assert name in source
+    assert 'InpProduct==PRODUCT_CL_MCL || InpProduct==PRODUCT_XTIUSD) return cl;' in source
+    assert 'InpProduct==PRODUCT_HG_MHG || InpProduct==PRODUCT_XCUUSD) return cu;' in source
+
+
+def test_cfd_value_drift_fails_the_build():
+    with pytest.raises(RuntimeError):
+        builder.check_cfd_families({'entry_ticks': {'CL': 2, 'XTIUSD': 3}})
 
 
 def test_profile_selection_is_required_and_tick_distances_match_source():

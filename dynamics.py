@@ -14,7 +14,8 @@ Layout
     Section 2  shared definitions      pr_rank, band_of, smoothed_rate, shrink, log_returns, atr, ema
     Section 3  personality traits      energy, noise, wickiness, swing rhythm, retracement profile,
                                        break follow through, dollar tie; shared traits per underlying
-    Section 4  structure readings      vol_swings (S1), structure_score (S2), timeframe ladder (S3),
+    Section 4  structure readings      main_swings (S1, market_structure.py main level since msema-1),
+                                       structure_score (S2), timeframe ladder (S3),
                                        pullback location (S4), break significance (S5), maturity (S6), coil (S7)
     Section 5  scaled parameters       T1 to T6 and the zone widths (T4)
     Section 6  cross market context    dollar basket, breadth, correlation breaks, context points
@@ -46,6 +47,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+import market_structure as mstruct
+
 LOG = logging.getLogger("scanner.dynamics")
 DYN_VERSION = "0.1"
 UNAVAILABLE = "unavailable"
@@ -72,7 +75,7 @@ DEFAULTS: dict[str, Any] = {
     "energy": {"volatile_ratio": 1.5},                                   # P1
     "noise": {"er_bars": 20, "window": 250},                              # P2
     "wick": {"window": 250},                                              # P3
-    "swing": {"theta_base": 1.5, "theta_min": 1.0, "theta_max": 3.0, "min_gap_bars": 2, "legs_window": 40},  # S1, P4
+    "swing": {"theta_base": 1.5, "theta_min": 1.0, "theta_max": 3.0, "min_gap_bars": 2, "legs_window": 40},  # S1, P4 (theta and min_gap_bars: reported only since msema-1; swings use structure.main)
     "structure_score": {"atr_scale": 1.0},                               # S2
     "clarity": {"legs": 8, "noisy_below": 0.40, "normal_above": 0.50},   # S3
     "retracement": {"levels": [0.382, 0.5, 0.618], "fail": 0.893, "percentiles": [25, 50, 75, 90]},  # P5
@@ -102,8 +105,11 @@ def _merge(base: dict, over: dict) -> dict:
 
 
 def dyn_cfg(cfg: dict) -> dict:
-    """The dynamics block merged over the defaults above."""
-    return _merge(DEFAULTS, cfg.get("dynamics") or {})
+    """The dynamics block merged over the defaults above, plus the scanner's `structure` block (main and
+    internal swing levels) under "structure" [STRUCT msema-1]."""
+    out = _merge(DEFAULTS, cfg.get("dynamics") or {})
+    out["structure"] = mstruct.structure_cfg(cfg)
+    return out
 
 
 def enabled(cfg: dict) -> bool:
@@ -284,61 +290,46 @@ def theta_for(noise: Optional[float], noise_ref: Optional[float], scfg: dict) ->
     return clip(base * noise / noise_ref, float(scfg["theta_min"]), float(scfg["theta_max"])), ""
 
 
-def vol_swings(high, low, close, atr_arr, theta: float, min_gap: int = 2) -> list[Swing]:
-    """[Dyn S1] Volatility scaled swing state machine.
-    Looking for a HIGH: track H* (highest High since the last confirmed low, at bar k*). Confirm a swing high at
-    the first bar t where H* - Close[t] >= theta * ATR14[t] and t - k* >= min_gap. Then look for a low from
-    k* + 1. Looking for a LOW mirrors it. Swings alternate by construction and never move.
-    [IMPL] Start: both trackers run until the first swing; if both conditions hold on the same bar the earlier
-    extreme wins. [IMPL] At most one swing is confirmed per bar; the new search is tested from the next bar."""
-    h, l, c, a = (np.asarray(x, float) for x in (high, low, close, atr_arr))
-    n = len(c)
+def main_swing_events(high, low, close, tick: float, scfg: dict, atr_arr=None) -> list[Swing]:
+    """[Dyn S1, STRUCT msema-1] Every committed MAIN structure swing in bar order (market_structure.find_swings
+    with the `structure.main` level). A later swing of the same side replaces the earlier one while the other
+    side has not committed; break_events walks this stream so each bar sees the swing that stood at its close."""
+    lv = mstruct.SwingLevel.of(scfg["main"])
+    return [Swing(p.kind, p.price, p.k, p.confirm)
+            for p in mstruct.find_swings(high, low, close, tick, lv, atr_arr)]
+
+
+def final_swings(events: list[Swing]) -> list[Swing]:
+    """The alternating sequence as it stands at the last bar (replaced swings removed)."""
     out: list[Swing] = []
-    if n == 0:
-        return out
-    state: Optional[str] = None          # None = either, "H" = looking for a high, "L" = looking for a low
-    hk, hv, lk, lv = 0, h[0], 0, l[0]
-    for t in range(n):
-        if state != "L" and h[t] > hv:
-            hk, hv = t, h[t]
-        if state != "H" and l[t] < lv:
-            lk, lv = t, l[t]
-        at = a[t]
-        if not np.isfinite(at) or at <= 0:
+    for s in events:
+        if out and out[-1].kind == s.kind:
+            if (s.kind == "H" and s.price > out[-1].price) or (s.kind == "L" and s.price < out[-1].price):
+                out[-1] = s
             continue
-        thr = theta * at
-        ch = state != "L" and (hv - c[t] >= thr) and (t - hk >= min_gap)
-        cl = state != "H" and (c[t] - lv >= thr) and (t - lk >= min_gap)
-        if ch and cl:
-            if hk <= lk:
-                cl = False
-            else:
-                ch = False
-        if ch:
-            out.append(Swing("H", float(hv), int(hk), t))
-            state = "L"
-            seg = l[hk + 1:t + 1]
-            j = int(np.argmin(seg))
-            lk, lv = hk + 1 + j, float(seg[j])
-        elif cl:
-            out.append(Swing("L", float(lv), int(lk), t))
-            state = "H"
-            seg = h[lk + 1:t + 1]
-            j = int(np.argmax(seg))
-            hk, hv = lk + 1 + j, float(seg[j])
+        out.append(s)
     return out
 
 
-def structure_score(swings: list[Swing], atr_now: float, scale: float = 1.0) -> dict:
-    """[Dyn S2] uH = tanh((High_n - High_n-1) / ATR), uL likewise; score = (uH + uL) / 2; state long when both
-    rise, short when both fall, else mixed. Check: highs up 1.2 ATR, lows up 0.3 ATR -> 0.56."""
+def main_swings(high, low, close, tick: float, scfg: dict, atr_arr=None) -> list[Swing]:
+    """[Dyn S1, STRUCT msema-1] Main structure swings as they stand at the last bar. Alternate by construction;
+    a swing is usable from the close of its `confirm` bar."""
+    return final_swings(main_swing_events(high, low, close, tick, scfg, atr_arr))
+
+
+def structure_score(swings: list[Swing], atr_now: float, scale: float = 1.0, tol: float = 0.0) -> dict:
+    """[Dyn S2] uH = tanh((High_n - High_n-1) / ATR), uL likewise; score = (uH + uL) / 2. State from the main
+    structure classes [STRUCT msema-1]: long on HH + HL, short on LH + LL, else mixed (equal highs or lows
+    within `tol` are neither). Check: highs up 1.2 ATR, lows up 0.3 ATR -> 0.56."""
     hs = [s.price for s in swings if s.kind == "H"][-2:]
     ls = [s.price for s in swings if s.kind == "L"][-2:]
     if len(hs) < 2 or len(ls) < 2 or atr_now is None or not np.isfinite(atr_now) or atr_now <= 0:
         return {"score": None, "state": UNAVAILABLE, "uH": None, "uL": None}
     uh = math.tanh((hs[1] - hs[0]) / (scale * atr_now))
     ul = math.tanh((ls[1] - ls[0]) / (scale * atr_now))
-    state = LONG if (uh > 0 and ul > 0) else SHORT if (uh < 0 and ul < 0) else "mixed"
+    up_h, up_l = hs[1] - hs[0] > tol, ls[1] - ls[0] > tol
+    dn_h, dn_l = hs[0] - hs[1] > tol, ls[0] - ls[1] > tol
+    state = LONG if (up_h and up_l) else SHORT if (dn_h and dn_l) else "mixed"
     return {"score": (uh + ul) / 2, "state": state, "uH": uh, "uL": ul}
 
 
@@ -575,8 +566,8 @@ def correlation(a: pd.Series, b: pd.Series, window: int, min_frac: float = 0.8) 
 
 @dataclass
 class SymBars:
-    """What the trait build needs for one instrument. `seq4` is the v1.0 alternating two bar pivot sequence
-    on the 4H bars (supplied by the scanner through Hooks)."""
+    """What the trait build needs for one instrument. `seq4` is the alternating INTERNAL structure swing
+    sequence on the 4H bars (supplied by the scanner through Hooks) [STRUCT msema-1]."""
     symbol: str
     group_key: str                  # fx_major | fx_cross | gold | spx | oil
     underlying: Optional[str]
@@ -584,6 +575,7 @@ class SymBars:
     dfd: pd.DataFrame
     df4: pd.DataFrame
     seq4: list
+    tick: float = 0.00001           # [STRUCT msema-1] instrument tick for the swing confirmation distance
 
 
 def raw_traits(bars: dict[str, SymBars], basket: Optional[pd.DataFrame], majors: list[str], icfg: dict,
@@ -611,13 +603,16 @@ def raw_traits(bars: dict[str, SymBars], basket: Optional[pd.DataFrame], majors:
         r["theta_4h"], r["theta_d"] = th4, thd
         r["flags"] += [x for x in (f4, fd) if x]
         a4, ad = atr(sb.df4), atr(sb.dfd)
-        sw4 = vol_swings(sb.df4["high"].values, sb.df4["low"].values, sb.df4["close"].values, a4, th4, int(scfg["min_gap_bars"]))
-        swd = vol_swings(sb.dfd["high"].values, sb.dfd["low"].values, sb.dfd["close"].values, ad, thd, int(scfg["min_gap_bars"]))
+        # [STRUCT msema-1] main structure swings; theta is reported but no longer sets the swings
+        stc = dcfg["structure"]
+        sw4 = main_swings(sb.df4["high"].values, sb.df4["low"].values, sb.df4["close"].values, sb.tick, stc)
+        swd_ev = main_swing_events(sb.dfd["high"].values, sb.dfd["low"].values, sb.dfd["close"].values, sb.tick, stc)
+        swd = final_swings(swd_ev)
         r["legs_4h"] = swing_legs(sw4, sb.df4["close"].values, a4, sb.df4.index, int(scfg["legs_window"]))
         r["legs_d"] = swing_legs(swd, sb.dfd["close"].values, ad, sb.dfd.index, int(scfg["legs_window"]))
         r["impulses"] = enumerate_impulses(sb.seq4, sb.df4["close"].values, sb.df4["high"].values, sb.df4["low"].values,
                                            a4, sb.df4.index, icfg, float(rcfg["fail"]))
-        r["breaks"] = break_events(sb.dfd["close"].values, sb.dfd["high"].values, sb.dfd["low"].values, ad, swd,
+        r["breaks"] = break_events(sb.dfd["close"].values, sb.dfd["high"].values, sb.dfd["low"].values, ad, swd_ev,
                                    sb.dfd.index, float(bcfg["follow_through_atr"]))
         r["usd_corr_60"] = r["usd_corr_250"] = None
         if basket is not None:
@@ -799,7 +794,7 @@ def stability(bars: dict[str, SymBars], basket: Optional[pd.DataFrame], majors: 
                 seq = [p for p in sb.seq4 if p.confirm < n4 // 2]
             else:
                 seq = [_Shifted(p, n4 // 2) for p in sb.seq4 if p.k >= n4 // 2 + 2 and p.confirm >= n4 // 2]
-            sl[sym] = SymBars(sym, sb.group_key, sb.underlying, sb.roll, d, h4, seq)
+            sl[sym] = SymBars(sym, sb.group_key, sb.underlying, sb.roll, d, h4, seq, sb.tick)
         raw, _ = raw_traits(sl, basket, majors, icfg, dcfg)
         halves.append(trait_table(raw, dcfg))
     out = {}
@@ -959,8 +954,8 @@ def impulse_passes(seq, close, atr_arr, direction: str, icfg: dict, min_mult: fl
         A, B = seq[i - 1], seq[i]
         if A.kind != a_kind or B.kind != b_kind:
             continue
-        if B.confirm < T - (int(icfg["max_age_4h_bars"]) - 1):
-            break
+        if icfg.get("max_age_4h_bars") is not None and B.confirm < T - (int(icfg["max_age_4h_bars"]) - 1):
+            break   # [OWNER cfg-0.18.0] null = no age limit
         seen = True
         span = B.k - A.k
         if not (int(icfg["min_span_bars"]) <= span <= int(icfg["max_span_bars"])):
@@ -1042,9 +1037,11 @@ def peer_momentum(d: int, corrs: dict[str, Optional[float]], scores: dict[str, O
     return (num / den if den > 0 else 0.0), peers
 
 
-def series_structure(values, noise_ref_d: Optional[float], dcfg: dict, high=None, low=None) -> dict:
+def series_structure(values, noise_ref_d: Optional[float], dcfg: dict, high=None, low=None,
+                     tick: float = 0.001) -> dict:
     """[Dyn X1] S1 and S2 on a Daily series. Close only (the basket U): Close as High and Low and the Wilder
-    average of |dU| as ATR. With High and Low (DXY): the ordinary ATR14."""
+    average of |dU| as ATR. With High and Low (DXY): the ordinary ATR14. Swings are main structure swings
+    [STRUCT msema-1]; `tick` sets the fixed confirmation and equal tolerance (both indexes quote to 0.001)."""
     v = np.asarray(values, float)
     ncfg, scfg = dcfg["noise"], dcfg["swing"]
     theta, flag = theta_for(noise_of(v, ncfg["er_bars"], ncfg["window"]), noise_ref_d, scfg)
@@ -1053,8 +1050,10 @@ def series_structure(values, noise_ref_d: Optional[float], dcfg: dict, high=None
         high = low = v
     else:
         a = atr(pd.DataFrame({"high": high, "low": low, "close": v}), 14)
-    sw = vol_swings(high, low, v, a, theta, int(scfg["min_gap_bars"]))
-    s2 = structure_score(sw, a[-1] if len(a) else None, float(dcfg["structure_score"]["atr_scale"]))
+    stc = dcfg["structure"]
+    sw = main_swings(high, low, v, tick, stc, a)
+    s2 = structure_score(sw, a[-1] if len(a) else None, float(dcfg["structure_score"]["atr_scale"]),
+                         stc["equal_tolerance_ticks"] * tick)
     return {"theta": theta, "flag": flag, "n": len(v), **s2}
 
 
@@ -1065,7 +1064,7 @@ def series_structure(values, noise_ref_d: Optional[float], dcfg: dict, high=None
 @dataclass
 class Hooks:
     """v1.0 helpers the layer borrows from the scanner (never redefined here)."""
-    find_pivots: Callable
+    find_swings: Callable           # find_swings(df, cfg, tick, "main" | "internal") [STRUCT msema-1]
     alternating_upto: Callable
     weekly_from_daily: Callable
     in_roll_window: Callable
@@ -1095,7 +1094,9 @@ DYN_CSV_KEYS = [
 
 
 def group_key(inst) -> str:
-    if inst.asset in ("gold", "spx", "oil"):
+    if inst.asset == "ndx":
+        return "spx"      # [IMPL cfg-0.16.0] NQ shrinks toward the equity index group with SPX500 and ES
+    if inst.asset in ("gold", "spx", "oil", "copper"):
         return inst.asset
     return "fx_cross" if inst.group == "FX cross" else "fx_major"
 
@@ -1146,7 +1147,6 @@ def build_traits(cfg: dict, dcfg: dict, data: list[InstrumentData], hooks: Hooks
                  basket_missing: list[str], asof: pd.Timestamp) -> dict:
     """[Dyn 3] The weekly trait file payload for every instrument that has bars."""
     majors = list(cfg["fx"]["majors"])
-    w = int(cfg["features"]["pivot_width"])
     icfg = cfg["features"]["impulse"]
     bars: dict[str, SymBars] = {}
     counts = {}
@@ -1154,8 +1154,9 @@ def build_traits(cfg: dict, dcfg: dict, data: list[InstrumentData], hooks: Hooks
         if not d.rows or TF_D_FULL not in d.bars:
             continue
         dfd, df4 = d.bars[TF_D_FULL], d.bars[TF_4H]
-        seq4 = hooks.alternating_upto(hooks.find_pivots(df4, w), len(df4) - 1)
-        bars[d.inst.symbol] = SymBars(d.inst.symbol, group_key(d.inst), d.inst.underlying, d.inst.roll, dfd, df4, seq4)
+        seq4 = hooks.alternating_upto(hooks.find_swings(df4, cfg, d.inst.tick, "internal"), len(df4) - 1)
+        bars[d.inst.symbol] = SymBars(d.inst.symbol, group_key(d.inst), d.inst.underlying, d.inst.roll, dfd, df4, seq4,
+                                      float(d.inst.tick))
         counts[d.inst.symbol] = {"daily": len(dfd), "h4": len(df4), "weekly": len(hooks.weekly_from_daily(dfd))}
         LOG.info("dynamics: %s returned %d Daily bars (%d Weekly, %d 4H)", d.inst.symbol, len(dfd),
                  counts[d.inst.symbol]["weekly"], len(df4))
@@ -1202,6 +1203,8 @@ def instrument_readings(d: InstrumentData, tr: Optional[dict], hooks: Hooks, cfg
     wk = hooks.weekly_from_daily(dfd)
     swings: dict[str, list[Swing]] = {}
     scale = float(dcfg["structure_score"]["atr_scale"])
+    stc = dcfg["structure"]
+    tol = stc["equal_tolerance_ticks"] * float(inst.tick)
     for tf, df, th in ((TF_4H, df4, theta4), (TF_D, dfd, theta_d), (TF_W, wk, theta_d)):
         key = tf.lower()
         if len(df) < 20:
@@ -1211,9 +1214,9 @@ def instrument_readings(d: InstrumentData, tr: Optional[dict], hooks: Hooks, cfg
             flags.append(f"{tf}: too few bars for swings")
             continue
         a = atr(df, 14)
-        sw = vol_swings(df["high"].values, df["low"].values, df["close"].values, a, th, int(scfg["min_gap_bars"]))
+        sw = main_swings(df["high"].values, df["low"].values, df["close"].values, float(inst.tick), stc, a)
         swings[tf] = sw
-        s2 = structure_score(sw, a[-1], scale)
+        s2 = structure_score(sw, a[-1], scale, tol)
         out[f"dyn_structure_score_{key}"], out[f"dyn_structure_state_{key}"] = s2["score"], s2["state"]
         v10 = d.v10_structure.get(tf)
         out[f"dyn_structure_agrees_{key}"] = None if (v10 is None or s2["state"] == UNAVAILABLE) else bool(s2["state"] == v10)
@@ -1276,8 +1279,7 @@ def instrument_readings(d: InstrumentData, tr: Optional[dict], hooks: Hooks, cfg
     out["dyn_usd_corr_60"] = tr.get("usd_corr_60")
     out["dyn_thin"] = bool(tr.get("thin", True))
     # per direction: S3 noisy C1, S4 pullback, T1/T2 would pass
-    w = int(fcfg["pivot_width"])
-    seq4 = hooks.alternating_upto(hooks.find_pivots(df4, w), len(df4) - 1)
+    seq4 = hooks.alternating_upto(hooks.find_swings(df4, cfg, inst.tick, "internal"), len(df4) - 1)
     icfg = fcfg["impulse"]
     ret = tr.get("retracement") or {}
     reach = {k[len("reach_"):]: v for k, v in ret.items() if k.startswith("reach_")}

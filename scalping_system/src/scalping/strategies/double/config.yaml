@@ -1,6 +1,6 @@
 strategy_id: double
 schema_version: 1
-version: '1.0'
+version: '1.1'
 setup_timeframe: 5min
 execution_timeframe: 1min
 mode: adaptive
@@ -23,7 +23,7 @@ coefficients:
   target1: 0.5
   target2: 1.5
 required_predicates:
-- two_strict_pivots
+- two_msema_swings
 - timed_separation
 - excursion
 - neckline
@@ -71,3 +71,23 @@ legacy_distance_unit: 1.0
 max_stop_atr: 5.0
 separation_min: 30
 separation_max: 120
+# Structure msema-1 (scalping/market_structure.py, decision Work/dev/decisions/0004): the swing level the double
+# top / bottom uses and both level definitions. internal = pattern pivots (default); main = market-structure swings.
+swing_level: internal
+structure:
+  internal:
+    left_bars: 2
+    right_bars: 2
+    use_atr: true
+    atr_length: 14
+    atr_mult: 1.0
+    fixed_ticks: 5
+    mode: Max of ATR/Fixed
+  main:
+    left_bars: 4
+    right_bars: 4
+    use_atr: true
+    atr_length: 14
+    atr_mult: 1.5
+    fixed_ticks: 10
+    mode: Max of ATR/Fixed
