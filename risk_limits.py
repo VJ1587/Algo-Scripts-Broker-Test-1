@@ -34,6 +34,7 @@ class RiskLimits:
     overall_drawdown_pct: Decimal = DEFAULT_OVERALL_DD_PCT
     day_halt_ideas: Decimal = DEFAULT_DAY_HALT_IDEAS
     account_daily_caps: dict = field(default_factory=lambda: dict(DEFAULT_ACCOUNT_DAILY_CAPS))
+    account_rules: dict = field(default_factory=dict)
     usd_bucket: tuple = USD_BUCKET
     macro_bucket: tuple = MACRO_BUCKET
 
@@ -53,8 +54,10 @@ class RiskLimits:
 def load_risk_limits(cfg: Optional[Mapping] = None) -> RiskLimits:
     raw = dict((cfg or {}).get("risk") or {})
     caps = dict(DEFAULT_ACCOUNT_DAILY_CAPS)
+    rules = {}
     for key, spec in (raw.get("accounts") or {}).items():
         if isinstance(spec, Mapping):
+            rules[str(key)] = dict(spec)
             if "daily_loss_pct" in spec:
                 caps[str(key)] = D(spec["daily_loss_pct"])
         else:
@@ -65,6 +68,7 @@ def load_risk_limits(cfg: Optional[Mapping] = None) -> RiskLimits:
         overall_drawdown_pct=D(raw.get("overall_drawdown_pct", DEFAULT_OVERALL_DD_PCT)),
         day_halt_ideas=D(raw.get("day_halt_ideas", DEFAULT_DAY_HALT_IDEAS)),
         account_daily_caps=caps,
+        account_rules=rules,
         usd_bucket=tuple(buckets.get("usd") or USD_BUCKET),
         macro_bucket=tuple(buckets.get("macro") or MACRO_BUCKET),
     )
@@ -147,6 +151,124 @@ def new_trade_block_reason(
         name = bucket_name(symbol, limits)
         return f"{name} bucket already holds one trade of risk ({limits.idea_risk_pct * 100:g}%)"
     return None
+
+
+def fundingpips_rules(limits: RiskLimits) -> dict:
+    return dict(limits.account_rules.get("fundingpips") or {})
+
+
+def server_day_id(ts) -> object:
+    """MT5 server midnight. Server clock is New York + 7h, so the day rolls at 17:00 New York."""
+    import pandas as pd
+    t = pd.Timestamp(ts)
+    if t.tzinfo is None:
+        t = t.tz_localize("UTC")
+    ny = t.tz_convert("America/New_York")
+    return (ny + pd.Timedelta(hours=7)).date()
+
+
+def daily_loss_base(day_start_balance, day_start_equity) -> Decimal:
+    """FundingPips daily limit uses the higher of that day's starting balance or equity."""
+    return max(D(day_start_balance), D(day_start_equity))
+
+
+def fundingpips_daily_floor(day_start_balance, day_start_equity, daily_loss_pct) -> Decimal:
+    base = daily_loss_base(day_start_balance, day_start_equity)
+    return base - base * D(daily_loss_pct)
+
+
+def fundingpips_max_floor(account_size, max_loss_pct) -> Decimal:
+    size = D(account_size)
+    return size - size * D(max_loss_pct)
+
+
+def fundingpips_buffer_floor(account_size, overall_pct) -> Decimal:
+    """vi's 5% overall buffer, measured from the static starting size."""
+    size = D(account_size)
+    return size - size * D(overall_pct)
+
+
+def projected_equity(equity, new_risk) -> Decimal:
+    return D(equity) - max(D(new_risk), Decimal(0))
+
+
+def fundingpips_warnings(rules: Mapping, snap: Mapping) -> list[str]:
+    warns = []
+    size = D(rules.get("account_size", 0) or 0)
+    equity = D(snap.get("equity", size or 0))
+    balance = D(snap.get("balance", equity))
+    if size <= 0:
+        return warns
+    day_bal = snap.get("day_start_balance", balance)
+    day_eq = snap.get("day_start_equity", equity)
+    daily_floor = fundingpips_daily_floor(day_bal, day_eq, rules.get("daily_loss_pct", "0.03"))
+    buffer_floor = fundingpips_buffer_floor(size, rules.get("overall_drawdown_pct", "0.05"))
+    daily_room = equity - daily_floor
+    daily_limit = daily_loss_base(day_bal, day_eq) * D(rules.get("daily_loss_pct", "0.03"))
+    if daily_limit > 0 and daily_room <= daily_limit * Decimal("0.20"):
+        warns.append(f"FundingPips daily loss is close: equity {equity} , floor {daily_floor}")
+    if equity - buffer_floor <= size * Decimal("0.01"):
+        warns.append(f"FundingPips overall buffer is close: equity {equity}, vi floor {buffer_floor}")
+    days = snap.get("days_since_closed_trade")
+    warn_days = int(rules.get("inactivity_warn_days", 25))
+    if days is not None and int(days) >= warn_days:
+        warns.append(f"FundingPips inactivity: no fully closed trade in {int(days)} days (warn at {warn_days}, breach at {int(rules.get('inactivity_breach_days', 30))})")
+    if str(rules.get("phase", "evaluation")) == "master" and not bool(rules.get("swing_addon", False)):
+        warns.append("FundingPips Master without Swing add-on: overnight and weekend positions are auto-closed")
+    return warns
+
+
+def fundingpips_block_reason(rules: Mapping, snap: Mapping, new_risk=0) -> Optional[str]:
+    """Block when stop risk plus current floating loss could touch the daily or max limit.
+
+    vi's 5% overall buffer is checked before the official 6% static max loss.
+    """
+    if not rules:
+        return None
+    size = D(rules.get("account_size", 0) or 0)
+    if size <= 0:
+        return "FundingPips account_size is missing"
+    equity = D(snap.get("equity", size))
+    balance = D(snap.get("balance", equity))
+    risk = max(D(new_risk), Decimal(0))
+    day_bal = snap.get("day_start_balance", balance)
+    day_eq = snap.get("day_start_equity", equity)
+    daily_pct = D(rules.get("daily_loss_pct", "0.03"))
+    daily_floor = fundingpips_daily_floor(day_bal, day_eq, daily_pct)
+    # Touching the floor is a breach, so equality blocks.
+    if equity <= daily_floor or projected_equity(equity, risk) <= daily_floor:
+        return "FundingPips daily loss limit: equity including floating loss and this stop could reach the 3% floor"
+    buffer = D(rules.get("overall_drawdown_pct", "0.05"))
+    buffer_floor = fundingpips_buffer_floor(size, buffer)
+    if min(equity, balance) <= buffer_floor or projected_equity(min(equity, balance), risk) <= buffer_floor:
+        return "vi overall buffer: equity or balance could reach the 5% static floor"
+    official_floor = fundingpips_max_floor(size, rules.get("max_loss_pct", "0.06"))
+    if min(equity, balance) <= official_floor or projected_equity(min(equity, balance), risk) <= official_floor:
+        return "FundingPips max loss: equity or balance could reach the static 6% floor"
+    days = snap.get("days_since_closed_trade")
+    breach_days = int(rules.get("inactivity_breach_days", 30))
+    if days is not None and int(days) >= breach_days:
+        return f"FundingPips inactivity: no fully closed trade in {int(days)} days"
+    if str(rules.get("phase")) == "master" and str(rules.get("reward_cycle", "")) == "on_demand":
+        cap = size * D(rules.get("master_idea_risk_pct", "0.01"))
+        if risk >= cap:
+            return "FundingPips Master on-demand: this trade idea's risk is not below 1% of account size"
+    return None
+
+
+def master_news_block(rules: Mapping, events, currencies, now) -> Optional[str]:
+    """Block Master entries from 5 minutes before to 5 minutes after high-impact news or speeches."""
+    if str(rules.get("phase", "evaluation")) != "master":
+        return None
+    if events is None or getattr(events, "empty", True):
+        return None
+    import news as newsmod
+    window = float(rules.get("master_news_window_minutes", 5))
+    near = newsmod.events_near(events, list(currencies or []), now, window, impacts=("High",))
+    if near.empty:
+        return None
+    e = near.iloc[0]
+    return f"FundingPips Master news window: {e['currency']} {e['title']} within {window:.0f} min"
 
 
 def account_key_of(account) -> str:

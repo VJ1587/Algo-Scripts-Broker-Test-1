@@ -37,7 +37,7 @@ accounts:
     login: null
     allow_algo: false
     currency: USD
-    risk_profile: trade_prime
+    risk_profile: trade_prime          # 2% daily and 5% overall are placeholders, pending official rules
 
   - id: fundingpips
     label: FundingPips
@@ -45,4 +45,4 @@ accounts:
     login: null
     allow_algo: false
     currency: USD
-    risk_profile: fundingpips
+    risk_profile: fundingpips          # rules live under risk.accounts.fundingpips in scanner_config.yaml

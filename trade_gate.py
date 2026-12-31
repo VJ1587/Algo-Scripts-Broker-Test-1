@@ -727,9 +727,34 @@ class Gate:
             if block:
                 say(f"  ! {block}")
                 return self.finish(t, "blocked", block)
+            fp_rules = limits.account_rules.get(risklim.account_key_of(acct)) or {}
+            if risklim.account_key_of(acct) == "fundingpips":
+                fp_rules = risklim.fundingpips_rules(limits)
+                snap = dict(snap)
+                snap.setdefault("equity", K)
+                snap.setdefault("balance", snap.get("balance", K))
+                for warn in risklim.fundingpips_warnings(fp_rules, snap):
+                    say(f"  ! {warn}")
+                    t.notes.append(warn)
+                fp_block = risklim.fundingpips_block_reason(fp_rules, snap, Decimal(0))
+                if fp_block:
+                    say(f"  ! {fp_block}")
+                    return self.finish(t, "blocked", fp_block)
+                news_block = risklim.master_news_block(
+                    fp_rules, self.news(), inst.calendar_currencies, self.now())
+                if news_block:
+                    say(f"  ! {news_block}")
+                    return self.finish(t, "blocked", news_block)
             owner = replace(OWNER_RISK, idea_risk_pct=limits.idea_risk_pct,
                             portfolio_risk_pct=limits.overall_drawdown_pct)
             t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), owner)
+            if (risklim.account_key_of(acct) == "fundingpips"
+                    and str(fp_rules.get("phase")) == "master"
+                    and str(fp_rules.get("reward_cycle")) == "on_demand"):
+                size = Decimal(str(fp_rules.get("account_size", K)))
+                cap = size * Decimal(str(fp_rules.get("master_idea_risk_pct", "0.01")))
+                # Stay strictly below the 1% on-demand warning.
+                t.allowed = min(t.allowed, cap - Decimal("0.01"))
             if risklim.bucket_name(row["symbol"], limits):
                 room = limits.trade_risk_amount(K) - risklim.bucket_open_risk(
                     row["symbol"], snap.get("open_risk_by_symbol") or {}, limits)
@@ -771,6 +796,18 @@ class Gate:
                 break
             for e in apply_mods(t, text, tick):
                 say(f"  ! {e}")
+        if risklim.account_key_of(acct) == "fundingpips" and t.risk is not None:
+            limits = risklim.load_risk_limits(self.cfg)
+            fp_rules = risklim.fundingpips_rules(limits)
+            snap = {}
+            if sess and hasattr(sess, "risk_snapshot"):
+                snap = dict(sess.risk_snapshot() or {})
+            snap.setdefault("equity", t.capital or Decimal(0))
+            snap.setdefault("balance", snap.get("balance", snap["equity"]))
+            fp_block = risklim.fundingpips_block_reason(fp_rules, snap, t.risk)
+            if fp_block:
+                say(f"  ! {fp_block}")
+                return self.finish(t, "blocked", fp_block)
         # news at decision time [OWNER cfg-0.6.0]
         blackout = self.news_check(inst, t)
         if blackout:

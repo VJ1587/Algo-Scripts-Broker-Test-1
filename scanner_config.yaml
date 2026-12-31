@@ -108,8 +108,28 @@ risk:
   day_halt_ideas: 1
   overall_drawdown_pct: 0.05
   accounts:
-    trade_prime: {daily_loss_pct: 0.02, overall_drawdown_pct: 0.05}
-    fundingpips: {daily_loss_pct: 0.03, overall_drawdown_pct: 0.05}
+    trade_prime:
+      daily_loss_pct: 0.02
+      overall_drawdown_pct: 0.05
+      rules_status: pending official rules
+    fundingpips:
+      # Official FundingPips 2-Step Pro. vi's buffers sit on top: 5% overall, 0.5% per trade, one-trade day halt.
+      phase: evaluation          # evaluation | master
+      account_size: 10000
+      swing_addon: false
+      reward_cycle: weekly       # weekly | on_demand
+      max_loss_pct: 0.06         # static, of starting account size
+      daily_loss_pct: 0.03       # of max(day start balance, day start equity); resets at MT5 server midnight
+      daily_loss_base: max_start_balance_equity
+      daily_reset: server_midnight
+      equity_based: true
+      overall_drawdown_pct: 0.05 # vi buffer under the official 6% static max loss
+      inactivity_warn_days: 25
+      inactivity_breach_days: 30
+      master_news_window_minutes: 5
+      master_idea_risk_pct: 0.01 # on-demand warning level; gate caps a new idea below this
+      profit_target_pct: 0.06    # phase 1 and phase 2; closed profit only
+      rules_status: official 2-step pro
   buckets:
     usd: [GBPUSD, USDCAD, USDJPY]
     macro: [ES, CL, XAUUSD, GC, SPX500]
