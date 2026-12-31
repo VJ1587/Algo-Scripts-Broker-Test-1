@@ -216,7 +216,7 @@ def test_zone_and_nearest_level():
     assert sc.in_psych_zone(eu, 1.1741, 0.001)[0] and not sc.in_psych_zone(eu, 1.1600, 0.001)[0]
 
 
-def test_psych_zone_fixed_15_pips_fx_and_atr_where_unset():
+def test_psych_zone_fixed_10_pips_fx_and_atr_where_unset():
     eu, uj, xau = UNIVERSE["EURUSD"], UNIVERSE["USDJPY"], UNIVERSE["XAUUSD"]
     assert sc.psych_zone_half_width(eu, 0.0004) == (pytest.approx(0.0015), "fixed")
     assert sc.psych_zone_half_width(uj, 0.04) == (pytest.approx(0.15), "fixed")

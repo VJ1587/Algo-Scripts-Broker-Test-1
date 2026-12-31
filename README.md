@@ -219,6 +219,34 @@ python broker_v11_algo.py --data-dir ./quotes --route L --news news.csv --out re
 
 See the script header for the CSV format used by `--data-dir` and `--news`.
 
+## Market structure reference (`structure/`)
+
+The owner's market structure rules (swings, HH / HL / LH / LL, trend, Weekly / Daily / 4H read, Daily POI) in three matching versions: Python (`structure/python/market_structure.py`), MQL5 (`structure/mql5/MarketStructure.mqh` + chart indicator `MarketStructure.mq5`) and Pine (`structure/pine/market_structure.pine`). Rules, defaults and known differences: [`structure/README.md`](structure/README.md).
+
+## TradingView indicator (`tradingview/kl_fib_confluence_setup.pine`)
+
+A Pine Script v6 overlay for **The Complete Setup System**. Paste it into the Pine Editor, *Add to chart*, and use it on the **2H** chart (the table warns if you're on another timeframe). It draws and checks the nine checklist items:
+
+| Step | What the indicator does |
+| --- | --- |
+| 1 Key levels | Boxes at every major (500 pips / $100 gold) and mid (250 pips / $50 gold) level. Box half-width is ±10 pips for FX; ±$10 for gold ($1 = 10 pips, so ±100 pips). On FX a fib level up to 10 pips outside a box is labelled NEAR BOX (developing), but does not count as the key level confluence. |
+| 2 Range | Finds a consolidation whose top and bottom each have ≥2 separate touches (by default both must sit at key levels). Draws the range box; on a **close** beyond the box ± half-width it clones the box in the breakout direction as the target. Signals are suppressed while price is inside an unbroken range. |
+| 3–4 Structure | **Swing point** = 3 candles on each side that do not exceed it, and price then moves at least 1.5 × ATR away; same rule on every timeframe. **Trend** = the last 2 swing highs and the last 2 swing lows step the same way; closes confirm. **Weekly** is context (agreeing with the Daily adds one confluence). **Daily** sets direction; ranging = no trade. **4H** is a health check: a pullback against the Daily is the setup forming; a 4H close beyond the last Daily higher low / lower high is a warning. **Daily POI** = last higher low / lower high ± the box width, widened to include earlier Daily swings and key level boxes within 0.5 × Daily ATR (drawn in yellow with the level count). Optional HH / HL / LH / LL labels on the chart's own timeframe. All higher timeframes use their last closed bar (no repainting). |
+| 5 Impulse | Daily ranging = no Fib. When the Daily trends, the Fib goes on the most recent clean impulse in the Daily direction, found on the 2H whatever chart you are on. Clean = swing low → swing high (or high → low), at least 2.5 × ATR, 3 to 40 candles, 60%+ closing in the move direction, average body 50%+ of range, slope 50%+ clean. A move that escapes a tight range (under 4 ATR over the 20 bars before A) or blows through a major key level box is a breakout: no Fib until price retests the broken level, then the Fib runs from the retest low (high) to the breakout high (low). A setup is dropped on a close beyond 78.6 or B, when the Daily trend is lost, or 60 2H bars after the impulse with no entry. |
+| 5b Daily + 4H fibs | The same impulse rules on the Daily (drawn in purple) and the 4H. The 2H level price reached sitting inside the Daily or 4H 38.2–61.8 band counts as the "stack" extra. |
+| 6 Fib ladder | 38.2 / 50 / 61.8 buy or sell limits with small / medium / large lot weights (1:2:3) and sizes from account and risk %. SL a few pips (default 5) beyond the 78.6. A close beyond 78.6 before entry marks the setup invalid. |
+| 7 Confluence | **Required:** price reaches the 2H 38.2 / 50 / 61.8, and a reversal candle (engulfing, hammer / shooting star, morning / evening star) **closes** at the zone. **Plus at least 1 extra:** fib level in a key box or the Daily POI; 2H structure shift (close beyond the last 2H lower high / higher low of the pullback); 8/14 EMA on the right side or crossed within 5 candles; Daily or 4H fib stacking; 78.6 false break (wick beyond, close back inside); Weekly agrees. Grade B = 3, A = 4, A+ = 5 or more. Risk stays one fixed % (1:2:3 ladder); you size up by grade. |
+| 7b R:R | Each limit label shows its R:R to TP1 / TP2 (distance to target ÷ distance to stop). Once the minimum confluences line up, the checklist shows R:R from the estimated entry (weighted average of the limits filled so far at 1:2:3, or the latest close if none) and marks it good at 2R+ to TP1 (adjustable). The signal label adds R:R from the candle close. The 38.2 is the starter entry (smallest lot, so a move is not missed): while only it has filled, the verdict uses the full 38.2/50/61.8 ladder plan, and the 38.2 R:R is shown alongside. |
+| 8 Manage | TP1 at -0.27 (partials, stop to breakeven), TP2 at -0.618. Trailing stop: after each new 4H higher high (lower low) the stop moves just beyond the new 4H higher low (lower high). Alerts for partials at a key level before TP1, "market may be done" (key level or extension plus a closed reversal candle on the 2H or 4H), and a **structure exit** on a Daily close beyond the last Daily higher low / lower high. |
+
+**Strategy version for backtesting:** `tradingview/kl_fib_confluence_strategy.pine` is the same script as a Pine `strategy()`, so it runs in TradingView's Strategy Tester. Entry mode is either a market entry at the close of the reversal candle that completes the setup (default) or the 38.2 / 50 / 61.8 limit ladder (1:2:3) placed as soon as the Fib is live. Size = "Risk if all three limits fill (%)" of equity. Stop 5 pips beyond the 78.6, TP1 -0.27 (50% by default, then the stop moves to breakeven), TP2 -0.618, optional 4H trail and optional exit on a Daily close beyond the last Daily higher low / lower high. Each Fib trades once. Margin is set to 1% (1:100); set commission and slippage in the Strategy Tester properties. When the indicator changes, copy the change into the strategy too.
+
+The checklist table sits bottom left by default. Settings › Display can hide it, move it, change its text size, or drop the detail column for a narrow version.
+
+Alerts: long setup, short setup, price entered fib zone, range breakout, TP1 hit, setup invalid / stopped, trail stop, partials at key level, market may be done, structure exit (plus `alert()` messages with grade, extras, entry, SL and targets).
+
+Zones match the scanner: FX ±10 pips (cfg-0.12.0), gold ±$10 and S&P ±10 points (cfg-0.10.0 / 0.11.0); on S&P "pips" in the table are index points. Lot sizes assume the quote currency is the account currency (true for EURUSD, GBPUSD, XAUUSD with a USD account).
+
 # Daily Instrument Scanner (Addendum v0.1)
 
 Python implementation of **Daily Instrument Scanner Addendum v0.1** (October 2, 2026) on top of
@@ -259,7 +287,7 @@ These live in `SETUP_RULES` and `grade_setup` in `scanner.py`. A and B setups ca
 | B setup | C1 + (C2 or C3 at 50%/61.8%) + one of C4, C5, C6 (3). Smaller size; a limit order is still valid if C1 + C3 are clean. |
 | Minor pairs | FX crosses: only a strong A setup with a closed C4 reversal candle counts. Do not rely on limit orders alone; size smaller than on majors. |
 | S&P and oil | SPX500, ES, WTI and CL: only an A setup counts; a B setup is listed as developing. |
-| Gold | B minimum is C1 + C2 + C3 (size very small); A adds a 50%/61.8% Fib stacked in the zone and a C4 close (morning star or bullish engulfing preferred). C1 is Weekly and Daily, no 4H. DXY falling is extra conviction for longs; check the Fed and safe-haven news. |
+| Gold | B minimum is C1 + C2 + C3 (size very small); A adds a 50%/61.8% Fib stacked in the zone and a C4 close (morning star or bullish engulfing preferred). C1 is the Daily trend; a Weekly that agrees lifts the ranking. DXY falling is extra conviction for longs; check the Fed and safe-haven news. |
 | Stop and targets | Stop at the 78.6% or 89% retracement; a close beyond it means the retracement went too deep. TP1 at the -27% extension (take 50-75% off), TP2 at -61.8%; after TP1 move the stop to breakeven. |
 | Weekly and Daily | Gold, S&P and oil: Weekly = bias, Daily = confirmation, and the Weekly overrides. Both bullish: buys only; both bearish: sells only (high confidence). Weekly bullish, Daily bearish: a retracement, wait for a Daily higher low and reversal, then buy (mirror for sells). Against the Weekly: avoid. Weekly consolidating: no bias, don't force it. |
 | Structure break | Gold, S&P and oil positions, checked every run: Daily intact but 4H broke = normal retracement, stay in and watch. Daily violated (a Daily close through the last higher low, or lower high for a short, or the Daily bias turning against the trade) = trade is done, get out; a Windows notification is sent. |
@@ -507,7 +535,7 @@ config). Nothing in the scanner sends, changes or closes orders.
 | Completed bars only, 250 bar checks, OHLC sanity (v1.0 §2) | `completed`, `check_bars` |
 | EMA seeded with SMA, Wilder ATR14 (v1.0 §2) | `ema`, `atr` |
 | Strict 2 bar pivots, confirm at k+2, alternation (v1.0 §2) | `find_pivots`, `add_alternating` |
-| Daily bias D01, 4H agreement D02 | `daily_bias`, `structure` |
+| Daily bias D01 (cfg-0.13.0 swings), 4H health C6 | `find_swings`, `daily_bias`, `structure`, `structure_health` |
 | Impulse I01 (6 bar recency, 3 to 30 bars, 2×ATR, efficiency 0.60, break of prior swing) | `select_impulse` |
 | Zones Z01, C1 to C6 | `in_psych_zone`, `candle_signal`, `structure_holding`, `grade_setup`, `score_instrument` |
 | COT index, pair mapping, ±2 table (Add 6.2) | `cot_for_instrument`, `cot_points` |
@@ -559,6 +587,14 @@ config). Nothing in the scanner sends, changes or closes orders.
 5e. **Grades (cfg-0.8.0).** A, B and developing as in Setup rules above. cfg-0.4.0 required C4 for every
    qualified setup; an A setup no longer does. On equal totals a Daily confirmation ranks above 4H, and
    4H above 2H.
+5f. **Market structure (cfg-0.13.0).** Swings used for trend, C1, C6, the Weekly read and the Daily POI need
+   3 bars each side and a 1.5 x ATR reaction before they count (`features.structure`); impulses, chart
+   patterns and the trend line keep `pivot_width: 2`, so pattern detection is unchanged. C1 is the Daily
+   trend alone (gold too since cfg-0.13.1). C6 is a 4H health check: a 4H pullback passes; a 4H close
+   beyond the last Daily higher low / lower high fails it. A Weekly trend that agrees adds 1 to the ranking
+   total. The Daily POI (last HL / LH +/- the zone, widened to earlier Daily swings and key boxes within
+   0.5 x Daily ATR) is shown under the plan and in the flags. Stops are unchanged: 78.6 / 89 on the
+   dashboard, 89.3 in the trade gate.
 6. **COT publication time.** Assumed position date + 3 days at 15:30 Eastern; holiday delays not
    modelled. Live, the CFTC API only returns published data, so this matters mainly for CSV
    backtests. Cross pair "weekly change" is the change in the rescaled cross index.

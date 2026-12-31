@@ -209,7 +209,8 @@ features:
     stop_fibs: [0.786, 0.89]
     tp_extensions: [-0.27, -0.618]
   # Chart patterns for C4 (Daily and 4H). Distances are multiples of the instrument's zone half-width,
-  # so FX (15 pip zone) gets the owner's pip rules and gold, S&P and oil scale with their zones.
+  # so FX (15 pip pattern basis) gets the owner's pip rules and gold, S&P and oil scale with their zones
+  # (pattern_zone_half_width: FX 0.0015, gold and S&P 20; cfg-0.11.0 / 0.12.0).
   chart_patterns:
     timeframes: [D, 4H]
     match_tol_zone_mult: {D: 6.67, 4H: 2.67}    # two bottoms/tops or two shoulders: FX 100 pips Daily, 40 pips 4H
