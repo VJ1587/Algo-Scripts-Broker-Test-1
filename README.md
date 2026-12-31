@@ -1,12 +1,155 @@
 # Algo-Scripts-Broker-Test-1
 
-Three scripts with separate jobs:
+Scripts and research packages with separate jobs:
 
 | Script | Job | Touches the market? |
 | --- | --- | --- |
+| `personality.py` | **The game.** Empire Game Market Personality engine: who gains, how each instrument normally behaves, where the fight should happen. Daily cards, monthly and quarterly reviews that validate or invalidate earlier calls. | Reads MT5, TradingView, FRED and CFTC. Places no orders. |
 | `broker_v11_algo.py` | **Research.** Backtests the BROKER-v1.1 rules on historical or synthetic quotes. | No. Simulated orders only. |
 | `scanner.py` | **Evaluation.** Scores live setups twice a day and says whether each is enough to take a trade (qualified, developing, or not shown). | Reads MT5 and TradingView. Places no orders. |
+| `futures_scalp_scanner.py` | **Scalping.** Scans ES, NQ, CL and GC on 5m and 1m bars for the seven WSGTA Futures Rule Book setups and prints entry, stop, targets and dollar risk. | Reads TradingView. Places no orders. |
 | `trade_gate.py` | **The hold.** The only path from a scanned setup to an order. Asks the owner before anything happens. | Only after the owner types CONFIRM, and only where algo orders are allowed. |
+| `scalping_system/` | **Adaptive scalping research.** Five independent methods with causal instrument/session profiles, bounded ATR distances, risk sizing and execution simulation. | No. Synthetic demonstrations and research simulation only; no broker adapter. |
+
+## Separate MT5 strategy scripts
+
+[`mt5/`](mt5/README.md) contains 23 individual MT5 files: the independent owner-supplied Gold / ES scaling strategy, seven institutional S1-S7 Python signal readers, seven
+Daily position-confluence methods and eight Futures scalp entry methods with ES/MES, NQ/MNQ, CL/MCL and GC/MGC profiles. Each MT5 reader/scanner has its own file. Institutional readers require their Python feed; daily/futures scanners calculate within MT5. Each `.mq5`
+is standalone, with its own compiled `.ex5`; ORB MOMO and ORB Trend are separated.
+See the installation guide for broker symbol/timezone inputs, source rule mappings
+and the external overlays not included in this technical conversion. Local delivery:
+`mt5/MT5_Separate_Strategies.zip`. Compilation passed; broker runtime validation
+and cross-language signal parity remain pending. No orders are placed.
+
+## Gold / ES scaling strategy (Pine v2.8.0 conversion)
+
+[`gold_es_scaling/`](gold_es_scaling/README.md) is the actual owner-supplied scaling
+indicator converted into an independent Python strategy and read-only MT5 feed
+reader (`Gold_ES_Scaling.ex5`). S/A/B retain their shared instrument book, scaling,
+risk tiers and New York numbering. It is separate from the futures scalp methods.
+See the guide for five-timeframe inputs and the bridge workflow. Local standalone
+delivery: `gold_es_scaling/Gold_ES_Scaling_Python_MT5.zip`; also included in the
+combined MT5 ZIP. No broker orders or position management are enabled.
+
+## Instrument-adaptive scalping system
+
+The complete implementation is in [`scalping_system/`](scalping_system/README.md),
+including all required modules, independent strategy configs/CLIs, synthetic
+stock/FX/futures examples, tests and documentation. The original 13-file prototype
+is preserved with verified hashes and a frozen `legacy/baseline-v0.zip`.
+
+The build validation recorded **107 modern tests**, **4 legacy tests**,
+**15 cross-asset smoke runs** and **6 engineering comparison variants**. These are
+synthetic engineering checks; real-data performance validation remains pending.
+
+Run from the package folder with `Development\.venv` (see Install). The editable install is needed for
+the CLI and for 6 of the 107 tests; it has not been run in `Development\.venv` (checked 2026-10-12):
+
+```powershell
+cd scalping_system
+$py = "..\..\..\.venv\Scripts\python.exe"     # Development\.venv
+& $py -m pip install -e '.[dev]'
+& $py examples/generate_synthetic_data.py --output examples/generated --seed 42
+& $py -m scalping.cli run --strategy trend --data examples/generated/stock_bars.csv --instrument configs/instruments/DEMO_STOCK.yaml --mode adaptive --synthetic --output results
+& $py -m pytest -q
+```
+
+See the [project README](scalping_system/README.md) for all five methods and modes,
+the [validation report](scalping_system/docs/VALIDATION_REPORT.md) for executed
+checks and limitations, and [source rules](scalping_system/docs/SOURCE_RULES.md)
+for the declared interpretations. Generated data/results, virtual environments,
+test scratch directories and credentials stay local under `.gitignore`.
+
+The [source delivery ZIP](scalping_system_delivery.zip) includes the package and
+the frozen baseline, with generated inputs/results and environments excluded.
+
+## Empire Game Market Personality engine (`personality.py`)
+
+Implements the *Empire Game Market Personality Framework* (October 6, 2026). Package `empire/`, one module per
+layer of the framework's data model (data, traits, regimes, pairs, levels, push, players, events, stories,
+journal, review, report, monitor). Analytical only: it never places orders.
+
+**Cadence.** `python personality.py` runs the daily loop. On the first run of a new month it also writes the
+monthly review for the month just ended, and on the first run of a new quarter the quarterly review. Each
+report reads the journal the earlier ones wrote, so calls are checked against what happened.
+
+| Run | What it does |
+| --- | --- |
+| Daily | Regime (dollar liquidity x risk appetite) and scoreboard (dollar index vs equal-weight dollar). Calendar windows. Events: event study, cross-market fingerprint, needle test, event weight, pressure. Character: eight traits, bands from each trait's own 20-year history, one distance-from-normal number, drift, relationship flips. Incentive gaps for pairs. The 20-year level map scored against random levels. One story card per instrument: likelihoods (base rates tilted by the ledger and pressure), reach, hold, EV at entry, four gates, grade, setup type, invalidation, long-term goal vs short-term behavior, alignment against **every configured scanner**. Exposure check. Every forecast is logged before the outcome and resolved after it. |
+| Monthly | Forecast scorecard (Brier, skill vs base rates, calibration buckets, hit rates by setup, grade, gates and alignment cell per scanner). Every written behavior in the ledger re-tested: validated, regime-dependent, invalidated or inconclusive, with status changes since last month. Measured profile vs last month. Plan alignment scores and pivot triggers. Event library; pressure half lives refit. |
+| Quarterly | Everything monthly plus the validation tests: round and market-made levels vs random levels, trait rankings out of sample (first 14 years vs last 6), pair math identity, incentive gap closure. Recalibrates T and lambda on the forecast log (after 30 resolved), nudges grade thresholds (after 30 per grade), retires setups below a coin flip, fires the pivot triggers (for example dropping the round-number grid if it shows no edge). |
+| Annual | The quarterly tests (no second recalibration) and personality year by year over the whole history. |
+| Evolution page | Second page of every quarterly and annual review: each instrument's phase per year and per quarter (stable, known phase, new phase, complete change, behavior flips) next to elections, changes of party control, policy regimes and market regimes. |
+
+All recalibration applies automatically (owner decision) and is logged with its reason and evidence in
+`data/personality/params_changelog.csv`. Ledger edits are snapshotted and diffed on every run.
+
+**Inputs**
+
+| File | You maintain | Notes |
+| --- | --- | --- |
+| `personality_config.yaml` | Universe, sources, windows, thresholds, scanners to compare against | Versioned like `scanner_config.yaml`. Source order per instrument: MT5, TradingView, then FRED for gaps. |
+| `personality_ledger.yaml` | Players and weights, incentive scores (B, K, U, C), levers, pain zones, plans and goals, hypotheses | Every entry carries an evidence label. `unverified` and `unknown` entries show on cards but are excluded from likelihoods. Seeded from the doc: **review every seed before trusting a grade.** |
+| `personality_events.yaml` | Wars, sanctions, policy shifts, confirmed headlines | Red-folder releases come in automatically from the scanner's calendar archive. |
+| `ledger/politics.yaml` | Heads of government and state, central bank heads, elections, changes of control, policy regimes | Seeded from memory and `unverified`; the evolution page lists the least certain entries. Does not feed likelihoods. |
+| `ledger/cycle_scorecard.yaml` | The 63 cycle inputs (9 players x 7 indicators): definitions, sources, refresh windows, values | Merged into the ledger players on load, so edits are snapshotted and diffed with the ledger. |
+
+**Scanners.** Add one entry per scanner under `scanners:` in the config. `scanner_json` reads `scanner.py`
+output; `generic_csv` and `generic_json` read any scanner that writes `symbol, direction, status`. Each card
+shows its alignment cell (aligned, watch, tactical, conflict, no trade) per scanner, and the reviews track
+results per cell, which is the framework's decisive test of whether the story layer adds value.
+
+**Outputs.** `output/personality/daily_<date>.html|json`, `monthly_<YYYY-MM>.*`, `quarterly_<YYYY-Qn>.*`, `annual_<YYYY>.*`, `evolution_<period>.html`.
+The journal lives in `data/personality/` (git-ignored, so back it up: it is the system's memory).
+
+```powershell
+python personality.py --demo                  # synthetic data, no network: check the install
+python personality.py                         # live: daily, plus monthly/quarterly when due
+python personality.py --run quarterly         # force a review now
+python personality.py --asof 2026-10-06       # point in time
+python personality.py --daemon                # stays running; daily at schedule.daily_utc on weekdays
+python -m pytest tests/test_personality.py -q
+```
+
+Windows Task Scheduler alternative to `--daemon`: a daily trigger Monday to Friday after the New York close
+running `python personality.py` in this folder (with MT5 open and logged in).
+
+**Before relying on it**
+
+- Check the data table at the bottom of the first live daily report: it shows which source each series came
+  from and any splice or quality issues. TradingView and FRED codes in the config are best knowledge, not verified.
+- Work through the ledger seeds. Weights are judgment; pain zone levels came from memory and start as `unverified`.
+- Expect most cards to grade C or none. Without confirmed events touching an instrument, pressure is zero and
+  nothing can grade A. That is the discipline working.
+- T starts high (2.0), keeping likelihoods close to the base rates until 30 forecasts resolve.
+## Futures scalp scanner
+
+Rules: WSGTA Futures Rule Book (updated October 2026). Settings: `scalp_config.yaml`; every value the
+rulebook leaves open is marked `[IMPL]` there so it can be tuned.
+
+| Setup | Timeframe | Order | What the scanner looks for |
+| --- | --- | --- | --- |
+| MOMO / Base | 5m | Stop market | 3+ bar base no taller than 1 ATR; entry ES 2 / NQ 4 / CL 2 / GC 2 ticks beyond it |
+| Trend | 5m | Limit at 9 EMA, then 15 EMA | 9 and 15 EMA rising (falling) and within ES 10 / NQ 40 / CL 10 / GC 10 ticks |
+| RMA | 5m | Limit at the level | Run of ES 40 / NQ 160 / CL 25 / GC 20 ticks or 2 ATR away from the 30/65/200 EMA, pivot or VWAP |
+| FFMA | 5m then 1m | Market | 5m RSI > 80 / < 20 and that far from the 9 EMA; triggers on the first 1m bar closing back toward it |
+| DB / DT | 5m | Limit at the second test | First bottom/top after ES 10 / NQ 30 points, CL 20 / GC 30 ticks; bounced 1 ATR; not broken |
+| ORB MOMO / Trend | 5m ORB until 09:45 ET, then 15m | Stop market / limit | Break of the ORB; after the break runs far enough, limit back at the ORB edge |
+| 1-Min Range Break | 5m + 1m | Stop limit 1 tick out | 5m and 1m trend vs 9/15 EMA with RSI; 3+ 1m bars with a flat top (bottom) within 2 ticks |
+
+Statuses: `TRIGGERED` (entry happened on the latest closed bar), `AT LEVEL` (price is on the limit),
+`ARMED` (stage the order), `WATCH` (FFMA waiting for the 1m turn).
+
+```powershell
+python futures_scalp_scanner.py --demo                      # offline, synthetic bars
+python futures_scalp_scanner.py                             # one live scan
+python futures_scalp_scanner.py --loop                      # rescan every minute; Windows alert on new signals
+python futures_scalp_scanner.py --symbols ES NQ --setups orb momo range_break
+```
+
+Output: a table in the console, `output/scalp/scalp_<time>.csv` and `output/scalp/latest.json`.
+TradingView without `TV_USERNAME` / `TV_PASSWORD` may serve delayed bars; the scanner warns when the
+last bar is more than 15 minutes old.
 
 ## Trade gate (the hold)
 
@@ -107,7 +250,8 @@ Zones match the scanner: FX ±10 pips (cfg-0.12.0), gold ±$10 and S&P ±10 poin
 # Daily Instrument Scanner (Addendum v0.1)
 
 Python implementation of **Daily Instrument Scanner Addendum v0.1** (October 2, 2026) on top of
-**Trading Algorithm Specification v1.0** (September 30, 2026). Code version 0.9.0, config `cfg-0.13.1` (market structure rules, see 5f).
+**Trading Algorithm Specification v1.0** (September 30, 2026). Code version 0.13.1 (`SCANNER_CODE_VERSION` in `scanner.py`), config `cfg-0.14.1`
+(`config_version` in `scanner_config.yaml`).
 
 Twice a day it scores 34 instruments in both directions against v1.0 confluences C1 to C6, adds a
 COT overlay and a headline sentiment overlay (each capped at ±2), and writes an HTML dashboard of the
@@ -125,12 +269,12 @@ The names and definitions live in `CONFLUENCES` in `scanner.py`. The dashboard, 
 
 | Check | Name | Passes when |
 |---|---|---|
-| C1 | Trend alignment | The Daily trend points in the trade direction: the last 2 swing highs and the last 2 swing lows both step that way (swing = 3 bars each side + a 1.5 x ATR reaction) and no Daily close has broken the last swing. Daily ranging = no trade. A Weekly trend that agrees lifts the ranking. |
-| C2 | Key level zone | Price is at or around a major or mid level: the latest completed 2H close is inside that level's zone. FX majors every 500 pips (1.3000), mids halfway (1.3250), ±10 pips; JPY pairs every 5.00 and 2.50, ±0.10; gold and S&P every 100 and 50, ±10; oil every 5.00 and 2.50, ±1.00. |
+| C1 | Trend alignment | Daily bias and 4H structure (HH/HL bullish, LH/LL bearish) point in the trade direction; if they conflict, no trade. Gold, S&P and oil: Weekly = bias, Daily = confirmation, no 4H (see Weekly and Daily). |
+| C2 | Key level zone | Price is at or around a major or mid level: the latest completed 2H close is inside that level's zone. FX majors every 500 pips (1.3000), mids halfway (1.3250), ±15 pips; JPY pairs every 5.00 and 2.50, ±0.15; gold every 100 ±10 and every 50 (mid) ±8; S&P every 100 and 50, ±20; oil every 5.00 and 2.50, ±1.00. |
 | C3 | Fibonacci retracement | Latest 2H close is within the ATR zone width of the 50% or 61.8% (golden, primary) or 38.2% (valid, lower conviction) retracement of the most recent clean 4H impulse. Stacked: a 50% or 61.8% level inside the C2 zone. |
 | C4 | Reversal at the zone | A reversal that started in the key level zone and closed on the Daily, 4H or 2H chart: hammer, inverted hammer, shooting star, hanging man, engulfing, tweezer, morning or evening star, reversal + marubozu, or a double top/bottom or head and shoulders closed beyond the neckline. |
 | C5 | 2H EMA momentum | On the 2H chart the 8 EMA is above the 14 EMA for a long, below it for a short. |
-| C6 | 4H health | The 4H has not closed beyond the last Daily higher low (lower high for a short). A 4H pullback against the Daily is the setup forming and passes; a 4H close beyond that level means the Daily trend is being challenged. |
+| C6 | Market structure | 4H structure holds at entry: the latest 4H swing low is a higher low (a lower high for a short) and no 2H close has broken it since. A close through it means structure is compromised: skip. Gold, S&P and oil use the Daily swing and Daily closes. |
 
 ### Setup rules
 
@@ -145,11 +289,13 @@ These live in `SETUP_RULES` and `grade_setup` in `scanner.py`. A and B setups ca
 | S&P and oil | SPX500, ES, WTI and CL: only an A setup counts; a B setup is listed as developing. |
 | Gold | B minimum is C1 + C2 + C3 (size very small); A adds a 50%/61.8% Fib stacked in the zone and a C4 close (morning star or bullish engulfing preferred). C1 is the Daily trend; a Weekly that agrees lifts the ranking. DXY falling is extra conviction for longs; check the Fed and safe-haven news. |
 | Stop and targets | Stop at the 78.6% or 89% retracement; a close beyond it means the retracement went too deep. TP1 at the -27% extension (take 50-75% off), TP2 at -61.8%; after TP1 move the stop to breakeven. |
-| Developing | Any 2 or more of C1-C6 that do not make a B setup, or an FX close up to 10 pips outside a key level zone plus one other check ("near zone", cfg-0.12.0). Watch only. |
+| Weekly and Daily | Gold, S&P and oil: Weekly = bias, Daily = confirmation, and the Weekly overrides. Both bullish: buys only; both bearish: sells only (high confidence). Weekly bullish, Daily bearish: a retracement, wait for a Daily higher low and reversal, then buy (mirror for sells). Against the Weekly: avoid. Weekly consolidating: no bias, don't force it. |
+| Structure break | Gold, S&P and oil positions, checked every run: Daily intact but 4H broke = normal retracement, stay in and watch. Daily violated (a Daily close through the last higher low, or lower high for a short, or the Daily bias turning against the trade) = trade is done, get out; a Windows notification is sent. |
+| Developing | Any 2 or more of C1-C6 that do not make a B setup. Watch only. |
 
 Owner decisions (October 7, 2026): majors are the 7 USD majors in the config (EURUSD, GBPUSD, USDJPY,
-USDCHF, USDCAD, AUDUSD, NZDUSD) and every other pair is a minor; gold C1 was Weekly + Daily without the
-4H (Daily only since cfg-0.13.1); S&P and oil trade A setups only. C4 keeps the full owner pattern list (cfg-0.3.0, cfg-0.4.0), and
+USDCHF, USDCAD, AUDUSD, NZDUSD) and every other pair is a minor; gold, S&P and oil C1 is Weekly bias + Daily
+confirmation without the 4H, and their C6 uses Daily structure (October 8); S&P and oil trade A setups only. C4 keeps the full owner pattern list (cfg-0.3.0, cfg-0.4.0), and
 every candle and chart pattern counts only at a key level zone; chart patterns name the level they
 formed at. The trade gate already uses the system's targets (TP1 -27 %, TP2 -61.8 %) and the 89.3 %
 stop for FX; it does not yet move the stop to breakeven after TP1.
@@ -158,31 +304,132 @@ The journal page labels each trade with its setup (the checks passed in the last
 for example `C1+C4+C5`) and shows win rate and net P/L by section, by setup and for each confluence
 with versus without. Under about 20 closed trades a group is too small to judge.
 
+## Dynamic layer (cfg-0.13.0): logged only, does not affect rank
+
+`dynamics.py` implements **Dynamic Structure and Personality Layer: Build Instructions v0.1** (October 8,
+2026; spec in `Development/planning/specs/dynamic-structure-personality-layer_spec.md`). It runs once per
+scan after the v1.0 scoring, ranking and footer are complete, and writes every reading beside the old
+result. Nothing in it changes a check, a grade, a rank, a score or a total; the acceptance test runs the
+demo with the layer off and on and requires every pre existing column to match.
+
+What it reads, per instrument and direction (fields start with `dyn_`):
+
+| Block | Readings |
+|---|---|
+| Trend (S1, S2, S3) | Volatility scaled swings (theta = 1.5 x noise / noise of the majors, clipped 1 to 3), a structure score in -1 to +1 on 4H, Daily and Weekly, whether it agrees with the v1.0 structure, 4H clarity and a timeframe ladder mode (normal / noisy, with hysteresis). |
+| Location (S4) | Pullback depth of the frozen impulse, its rank against the instrument's own continued retracements, and the reach and hold rates for the nearest ladder level. |
+| Condition (S5, S6, S7) | Daily close depth beyond the bias invalidation in ATR against the instrument's break_depth_min; stretched, momentum fading, exhaustion candle, exhaustion confirmed, coiled and release flags. |
+| Scaled parameters (T1 to T6) | Impulse size and efficiency gates, zone fraction, stop buffer and ladder expiry from the instrument's own legs, logged beside the fixed values; whether the latest impulse would pass the scaled gates. |
+| Zone widths (T4) | Four widths with their C2 result, distance and expected pass rate: the fixed grid zone that decides today, the v1.0 ATR width, 0.25 x Daily ATR20, and the noise scaled width. Also appended to `logs/c2_rejections.csv`. |
+| Context (X1 to X5) | Dollar basket score from the 7 majors, DXY cross check, breadth, correlation breaks (EURUSD-GBPUSD, XAUUSD-basket, AUDUSD-XAUUSD) and context points -2 to +2. Shown in their own column; never added to total. |
+
+Personality traits (energy, noise, wickiness, swing rhythm, retracement profile, break follow through,
+dollar tie) are computed once a week on the first run after the Saturday COT pull and saved to
+`data/personality/personality_<date>.json` (never overwritten, reused all week; `dynamics.trait_refresh:
+always` recomputes every run). A CFD and the futures contract on the same underlying share one trait set.
+Fewer than 30 observations shrinks a statistic toward its group (FX majors, FX crosses, gold, S&P, oil) and
+flags it "thin". The file also holds the E1 stability report (Spearman between the first and second half
+of history per trait) and the Daily bar count per symbol; anything under 1,300 bars is flagged.
+
+Data: the Daily pull is now 1,300 bars (`bars.n_bars_daily`) and Weekly bars are built from it (minimum
+150, else "noisy mode unavailable"). The v1.0 scoring keeps reading the most recent 400 Daily bars
+(`bars.n_bars_daily_scoring`), because the Daily bias walk is path dependent and a longer history would
+have moved live bias readings; see `planning/decisions/2026-10-08-dynamics-layer-side-by-side.md`.
+
+Where it shows up: a `dynamics` object per row in the scan JSON, `dyn_` columns after the existing CSV
+columns, a "Dynamic layer" column on the top 5 table with four lines (Trend, Location, Condition, Context),
+a "Dynamics" line in the dashboard header, `logs/dynamics_compare.csv` (one line per instrument per scan:
+v1.0 structure vs S2 state, fixed vs scaled impulse gates, the four widths and their C2 results), and the
+extra width columns in `logs/c2_rejections.csv` (the pre existing log is kept as
+`c2_rejections_pre_dynamics.csv`). `data/personality/dyn_tf_mode.json` persists the ladder mode.
+
+Before anything is switched on: the Section 9 evidence (E1 to E6) on at least 100 closed ideas, then a
+config version bump with the reason. P7 (conviction, level respect) waits for the empire modules.
+
+## Branches and worktrees
+
+Checked 2026-10-12.
+
+- **`Scanner` is the working branch.** GitHub's default branch is `main`, which is behind it:
+  `git rev-list --left-right --count main...Scanner` gives `0 16` (main has nothing Scanner lacks;
+  Scanner has 16 commits main lacks). Local `Scanner` matches `origin/Scanner` as last fetched (no fetch was run for this check).
+- **Two sibling worktrees,** kept by owner decision:
+
+  | Folder | Branch | State vs `Scanner` |
+  | --- | --- | --- |
+  | `../Algo-Scalp` | `claude/pensive-hamilton-jicnv6` | Fully merged (0 commits not in Scanner) |
+  | `../Algo-Personality` | `claude/laughing-lovelace-6ghrqm` | Merged on 2026-10-08 (`35aa106`), later commit `1db0995` (2026-10-12) is not merged as a commit, but its changes are already in Scanner (checked with a reverse-apply). Nothing would be lost by removing this worktree. |
+
+- **This repo's `data` and `output` are the one live journal.** The junctions that linked
+  `Algo-Personality\data` and `\output` here were removed on 2026-10-12, and
+  `Development/src/cot_reports/distribute_cot.py` writes `data/cot/cot_distributed.csv` only to this repo,
+  using this repo's `scanner_config.yaml`.
+
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `scanner.py` | The scanner (single module) |
-| `scanner_config.yaml` | Versioned parameters: universe, grids, COT codes, theme weights, keywords |
+| `dynamics.py` | Dynamic Structure and Personality Layer (cfg-0.13.0), logged beside the v1.0 results |
+| `scanner_config.yaml` | Versioned parameters: universe, grids, COT codes, theme weights, keywords, the `dynamics` block |
 | `tests/test_scanner.py` | Unit tests (pivots, bias, impulse, zones, candles, COT, sentiment, ranking, MT5 time and routing, journal) |
-| `requirements.txt` | Dependencies |
+| `tests/test_dynamics.py` | The ten build tests of the dynamics instructions plus the S2, X4 and X5 check values |
+| `trade_plan.py` | Entry range, stop, TP1 and R:R grade for each A, B and developing setup (cfg-0.14.0). Pure functions; no orders, no sizes |
+| `personality.py` | Empire Game Market Personality engine entry point (daily, monthly, quarterly, annual reviews) |
+| `empire/` | Personality engine package: one module per layer (data, traits, regimes, pairs, levels, push, players, events, stories, journal, review, report, monitor, evolution, config) |
+| `personality_config.yaml`, `personality_ledger.yaml`, `personality_events.yaml` | Personality engine config, ledger and event list |
+| `ledger/` | Personality ledger files: `politics.yaml`, `cycle_scorecard.yaml`, `personality_profiles.yaml`, `crown_macro.yaml` |
+| `news.py` | Forex Factory red-folder calendar for the scanner, the trade gate and the backtest |
+| `trade_gate.py` | Owner approval hold between a scanned setup and any order |
+| `accounts.example.yaml` | Template for the git-ignored `accounts.yaml` used by the trade gate |
+| `futures_scalp_scanner.py` | Futures scalp scanner (ES, NQ, CL, GC; seven WSGTA Futures Rule Book setups) |
+| `scalp_config.yaml` | Futures scalp scanner settings |
+| `broker_v11_algo.py` | BROKER-v1.1 research and backtest script |
+| `mt5/` | 23 standalone MT5 scripts, their templates, `build_scripts.py` and `validate_delivery.py` |
+| `gold_es_scaling/` | Gold / ES scaling strategy (Pine v2.8.0 conversion) in Python plus a read-only MT5 feed reader |
+| `scalping_system/` | Instrument-adaptive scalping research package (five methods, synthetic data only) |
+| `scalping_system_delivery.zip` | Source delivery ZIP of `scalping_system/` |
+| `tests/` | Root tests: scanner, dynamics, trade plan, trade gate, news, personality, futures scalp, shared FRED cache |
+| `requirements.txt` | Dependencies for the root scripts |
 
 ## Install
 
+One interpreter: `Development\.venv` (Python 3.14.7, checked 2026-10-12). The scanner daemon also runs
+from it. There is no `.venv` inside this repo.
+
+This repo has its own `requirements.txt` (pandas, numpy, PyYAML, requests, pytest, MetaTrader5 on
+Windows). `Development/requirements.txt` belongs to the supply chain digital twin and does not cover
+MetaTrader5, requests or tvdatafeed, so use this one. From this folder:
+
+```powershell
+$py = "..\..\.venv\Scripts\python.exe"        # Development\.venv
+& $py -m pip install -r requirements.txt       # includes MetaTrader5 on Windows
+& $py -m pip install --upgrade git+https://github.com/rongardF/tvdatafeed.git
+& $py -m pip install transformers torch        # only if you want FinBERT sentiment now
 ```
-python -m venv .venv
-.venv\Scripts\activate            # Windows   (macOS/Linux: source .venv/bin/activate)
-pip install -r requirements.txt  # includes MetaTrader5 on Windows
-pip install --upgrade git+https://github.com/rongardF/tvdatafeed.git
-pip install transformers torch    # only if you want FinBERT sentiment now
-```
+
+Installed in `Development\.venv` on 2026-10-12: pandas 3.0.6, numpy 2.5.2, PyYAML 6.0.3, requests
+2.34.2, pytest 9.1.1, MetaTrader5 5.0.6231, tvdatafeed 2.1.0. `transformers` and `torch` are not
+installed, so FinBERT sentiment is off. The command examples below write `python`; run them with
+`Development\.venv\Scripts\python.exe`.
 
 MetaTrader 5 needs Windows and the MT5 desktop terminal installed, open and logged in to the broker
 account. Without it (or with `mt5.enabled: false`) every instrument uses TradingView and the
 dashboard and journal note that MT5 is unavailable.
 
-Optional TradingView login (more history, fewer limits): set `TV_USERNAME` and `TV_PASSWORD`
-environment variables. Without them the library runs in anonymous mode.
+### Environment variables
+
+Names only; never put values in this repo.
+
+| Variable | Read by | Purpose |
+| --- | --- | --- |
+| `TV_USERNAME` | `scanner.py`, `futures_scalp_scanner.py`, `empire/data.py` | Optional TradingView login (more history, fewer limits). Without it tvdatafeed runs anonymous and may serve delayed bars. |
+| `TV_PASSWORD` | same as `TV_USERNAME` | Password for that login |
+| `FRED_CACHE_DIR` | `empire/data.py` (`FredDaily`) | Shared FRED cache folder, `Development\data\fred`, filled by `Development/src/services/fred_cache`. Set as a Windows User environment variable. When unset or a series is missing, the engine downloads from FRED directly. |
+
+These are the only `os.environ` reads in this repo's Python code (grep, 2026-10-12). The full list of
+variables across `Development` and the scanner daemon setup are in `Development/.env.example` and
+`Development/ops/deploy/scheduled-jobs_runbook.md`.
 
 ## Run
 
@@ -194,8 +441,25 @@ python scanner.py --run intraday                 # one run between the two main 
 python scanner.py --daemon                       # stays running; every 2 hours at :05 UTC
 python scanner.py --journal                      # rebuild only the journal and balance page from MT5
 python scanner.py --source csv --asof 2026-10-02T12:05Z   # point in time from your own CSV bars
-python -m pytest -q                              # tests
 ```
+
+### Tests
+
+There is no pytest config at the repo root, so `python -m pytest -q` from here collects every
+subfolder and stops with 4 collection errors (checked 2026-10-12 with `Development\.venv`): three
+access-denied scratch folders under `gold_es_scaling/validation/` and `scalping_system/tests`
+(`No module named 'scalping'`). Run each suite on its own:
+
+| Command (from this folder unless noted) | Result 2026-10-12, `Development\.venv` |
+| --- | --- |
+| `python -m pytest tests -q` | 232 passed, 1 warning, about 8 minutes |
+| `python -m pytest gold_es_scaling/tests -q` | 22 passed |
+| `python -m pytest mt5/tests -q` | 11 passed |
+| `cd scalping_system; python -m pytest -q` | 107 passed (2026-10-12) |
+
+`scalping_system` is installed in `Development\.venv` as an editable package
+(`python -m pip install -e ".[dev]"` from `scalping_system`, done 2026-10-12). Six of its tests start a
+new Python process and import `scalping`, so they fail on any interpreter without that install.
 
 `--run auto` (the default) picks evening before 06:00 or after 18:00 UTC, pre NY otherwise.
 
@@ -242,12 +506,23 @@ config). Nothing in the scanner sends, changes or closes orders.
 - `output/scan_<UTC stamp>_<run>.html`: self contained dashboard (header with versions and data
   freshness, top 5 table, all candidates, every instrument with its rejection reason)
 - `output/scan_<UTC stamp>_<run>.json` and `.csv`: every row, for later backtest comparison
+- Trade plans (cfg-0.14.0, `trade_plan.py`): every A, B and developing setup gets an entry range (FX 10 pips,
+  JPY 0.10, gold $2, S&P 5 points = 20 ES ticks, oil $1), a stop beyond the Fib 78.6% or the last swing, and
+  TP1 = nearest of Fib -27%, last opposing swing, next key level. R:R on TP1 from the worst entry is graded
+  A 3:1+, B 2:1+, C 1:1+; below 1:1 is not a trade. Separate from the confluence grade; never changes rank.
+  Dashboard section "Trade plans"; JSON `trade_plan`; CSV `entry_low, entry_high, stop, tp1, rr, rr_grade`.
+  Spec: `Development/planning/specs/trade-plan-rr-grade_spec.md`
 - The dashboard also shows MT5 open positions and broker bid, ask and spread for the 28 pairs
 - `output/journal.html`: account balance, equity and margin; a balance snapshot per run; every MT5
   position (from deal history, `journal.history_days`) with open and close time, prices, net P/L, and
   the confluences the last live scan before the entry logged for that instrument and direction
 - `logs/mt5_account.csv`: balance snapshot log; `logs/trade_journal.csv`: the journal as a table
-- `logs/c2_rejections.csv`: C2 pass/fail and distance to the nearest level per instrument per run
+- `logs/c2_rejections.csv`: C2 pass/fail and distance to the nearest level per instrument per run, plus the
+  four zone widths of the dynamics layer (cfg-0.13.0)
+- `logs/dynamics_compare.csv`: v1.0 structure vs the dynamic structure state, fixed vs scaled impulse gates,
+  zone widths and context points, one line per instrument per scan
+- `data/personality/personality_<date>.json`: the weekly trait file; `data/personality/dyn_tf_mode.json`: the
+  timeframe ladder mode per instrument
 - `logs/scanner.log`: run log, including the CFTC market name returned for each COT code
 - `data/calendar_snapshots/`: Forex Factory snapshots (the feed keeps no history)
 - `data/headlines/`: headline archive (sentiment backtests start from the first capture date)
@@ -268,6 +543,7 @@ config). Nothing in the scanner sends, changes or closes orders.
 | Calendar countdown and event risk (Add 6.4) | `next_event` |
 | Sections and ranking (Add 8) | `score_instrument`, `rank` |
 | Dashboard and machine readable copy (Add 9) | `render_html`, `write_outputs` |
+| Dynamic layer S1 to S7, P1 to P8, T1 to T6, X1 to X5 (Dyn v0.1) | `dynamics.py`: `vol_swings`, `structure_score`, `raw_traits`, `summarize_traits`, `instrument_readings`, `context_all`, `apply_layer` |
 
 ## Implementation choices the documents leave open (test defaults, all flagged `[IMPL]` in code)
 
@@ -282,16 +558,13 @@ config). Nothing in the scanner sends, changes or closes orders.
 4. **Impulse void.** An impulse is dropped once a 4H close passes its origin A (config switch).
 5. **No impulse.** If no impulse qualifies, C3 is false and zone width uses the latest 4H ATR.
 5a. **Key levels are zones (cfg-0.2.0).** Every major and mid grid level is a zone of fixed
-   half-width `grids.<grid>.zone_half_width`: FX 0.0010 (10 pips; was 15 before cfg-0.12.0), JPY pairs 0.10, gold $10 (XAUUSD
-   and GC; $1 = 10 pips, so +/-100 pips; was $20 before cfg-0.10.0), S&P 10 points (was 20 before cfg-0.11.0), oil $1.00
-   (placeholder; a $10-20 box would overlap the $2.50 oil grid). C2 and the fib ladder test against this zone. A grid with `zone_half_width: null` falls back
-   to the ATR width and is flagged "zone width not set". Chart-pattern (C4) tolerances scale from
-   `pattern_zone_half_width` when set: FX keeps 15 pips (JPY 0.15), gold and S&P keep 20, so narrowing
-   the zones (cfg-0.10.0 to 0.12.0) did not change pattern detection.
-5c. **Near zone (cfg-0.12.0, FX only).** A 2H close outside the zone but within `near_zone_width`
-   (10 pips) of its edge does not score C2. With at least one other check the setup is listed as
-   developing, with a note such as "Near key level: 4.0 pips outside the 1.3 major zone; becomes B on a
-   2H close inside the zone". It is never graded A or B. C3 tolerance still uses the ATR width.
+   half-width `grids.<grid>.zone_half_width`: FX 0.0015 (15 pips), JPY pairs 0.15, gold $10 at majors (XAUUSD
+   and GC), S&P 20 points, oil $1.00 (gold's 20% of major spacing; $20 would overlap the $2.50 oil
+   grid). Gold mid levels (every $50) use a tighter $8 zone (`mid_zone_half_width`, cfg-0.11.0): a mid is a
+   weaker level, and at ±$20 the gold zones covered 80% of all prices, so C2 barely filtered. Majors narrowed to ±$10 (cfg-0.12.0): coverage is now 36%. Gold chart pattern
+   sizes stay on the old $20 basis (`pattern_half_width`) so only the key level filter changed.
+   C2 and the fib ladder test against this zone. A grid with `zone_half_width: null` falls back
+   to the ATR width and is flagged "zone width not set". C3 tolerance still uses the ATR width.
 5b. **Wick principle (flag only).** The scanner counts completed 2H candles in the last 6 whose wick
    reaches into the zone and is rejected in the trade direction (wick at least the body and the
    opposite wick, close not through the zone). Two or more adds a "zone tested: N wicks" flag. It never
@@ -331,6 +604,16 @@ config). Nothing in the scanner sends, changes or closes orders.
    weights without recency. JPY and CHF get the higher conflict weight only; no safe haven sign flip
    was specified, so none is applied.
 8. **Hawk/dove and supply direction** come from keyword lists in config, versioned with the weights.
+9. **Dynamic layer (cfg-0.13.0), choices the build instructions leave open.** S1 starts with both trackers
+   running until the first swing (the earlier extreme wins a same bar tie) and confirms at most one swing per
+   bar. P5 counts "continued" when a bar both retraces to the fail level and trades beyond B, and T6 uses the
+   median bars to the deepest point among continued impulses. P6 "followed through" means a further 1 ATR past
+   the break close before any Daily close back through the swing level. Percentile ranks need 100 values; the
+   FX major references need 4 of the 7 majors, else theta falls back to its base with a flag. The E1 stability
+   split halves each series by its own bar count. Cross instrument alignment uses the trade date (New York
+   time + 7h), the empire data convention. The S7 release test sizes the range against ATR14 of the bar before
+   the release bar. Group shrinkage uses the statistic computed on the group's pooled observations. The v1.0
+   scoring keeps a 400 bar Daily window while the layer reads 1,300 (decision record of October 8, 2026).
 
 ## Open items before treating output as validated (Addendum §10)
 
@@ -364,3 +647,8 @@ tone; its output says nothing about markets.
 
 Governance: change any threshold, weight, spacing or cap by bumping `config_version` and adding a
 `changelog` line in the config (v1.0 §12).
+
+
+### COT distribution, code 0.13.1 (2026-10-10)
+
+The COT loader merges `cot.distributed_csv_path` with API pulls, preserves newer API weeks, and uses the distributed official release for matching dates. Local history remains subject to the existing publication and stale-data checks. October 6 positions and 162 weeks of history are in `data/cot/cot_distributed.csv`. The full report archive and distribution guide are in `../cot_reports/README.md`.

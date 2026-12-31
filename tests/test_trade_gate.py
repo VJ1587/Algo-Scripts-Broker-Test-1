@@ -181,7 +181,7 @@ def test_skip_is_logged_and_nothing_sent(tmp_path):
 
 def test_algo_on_demo_sends_only_after_confirm(tmp_path):
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
-    done, log, said, sessions = run_gate(tmp_path, ["y", "1", "", "a", "CONFIRM"], [acct])
+    done, log, said, sessions = run_gate(tmp_path, ["y", "", "test reason", "1", "", "a", "CONFIRM"], [acct])
     assert log["decision"].iloc[-1] == "sent (algo)" and len(done) == 1
     m = sessions[0].mt5
     assert len(m.checked) == len(m.sent) == 6                   # 3 legs x (TP1 half + TP2 half)
@@ -191,20 +191,20 @@ def test_algo_on_demo_sends_only_after_confirm(tmp_path):
 
 def test_anything_but_confirm_cancels(tmp_path):
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
-    done, log, _, sessions = run_gate(tmp_path, ["y", "1", "", "a", "confirm"], [acct])
+    done, log, _, sessions = run_gate(tmp_path, ["y", "", "test reason", "1", "", "a", "confirm"], [acct])
     assert done == [] and log["decision"].iloc[-1] == "cancelled" and sessions[0].mt5.sent == []
 
 
 def test_live_account_cannot_use_algo_by_default(tmp_path):
     acct = tg.Account("l", "Live", "mt5", allow_algo=True)
-    done, log, said, sessions = run_gate(tmp_path, ["y", "1", "", "a", "CONFIRM"], [acct], mode="real")
+    done, log, said, sessions = run_gate(tmp_path, ["y", "", "test reason", "1", "", "a", "CONFIRM"], [acct], mode="real")
     assert log["decision"].iloc[-1] == "approved (manual)" and sessions[0].mt5.sent == []
     assert any("demo first" in s for s in said)
 
 
 def test_modifications_and_manual_account_logged(tmp_path):
-    manual = tg.Account("f", "Futures", "manual")
-    answers = ["y", "1", "50000", "0", "stop=1.1040 lots=0.1,0.1,0.2", "", "m", "CONFIRM"]
+    manual = tg.Account("f", "Futures", "manual", value_per_point={"EURUSD": "100000"})
+    answers = ["y", "", "test reason", "1", "200000", "0", "stop=1.1040 lots=0.1,0.1,0.2", "", "m", "CONFIRM"]  # gate-0.3.0: 0.5% cap
     done, log, _, _ = run_gate(tmp_path, answers, [manual])
     last = log.iloc[-1]
     assert last["decision"] == "approved (manual)" and "stop 1.10535 -> 1.10400" in last["modifications"]
@@ -213,7 +213,7 @@ def test_modifications_and_manual_account_logged(tmp_path):
 
 def test_risk_above_ceiling_blocks_algo_and_needs_override(tmp_path):
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
-    answers = ["y", "1", "lots=5,5,5", "", "a", "no", ]
+    answers = ["y", "", "test reason", "1", "lots=5,5,5", "", "a", "no", ]
     done, log, said, sessions = run_gate(tmp_path, answers, [acct])
     assert log["decision"].iloc[-1] == "cancelled" and sessions[0].mt5.sent == []
     assert any("ceiling" in s for s in said)
@@ -221,7 +221,7 @@ def test_risk_above_ceiling_blocks_algo_and_needs_override(tmp_path):
 
 def test_no_impulse_starts_market_at_live_price_and_owner_sets_stop(tmp_path):
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
-    answers = ["y", "1", "stop=1.1300 tp1=1.1450 tp2=1.1500", "", "m", "CONFIRM"]
+    answers = ["y", "", "test reason", "1", "stop=1.1300 tp1=1.1450 tp2=1.1500", "", "m", "CONFIRM"]
     done, log, said, _ = run_gate(tmp_path, answers, [acct], rows=[row(A=None)])
     last = log.iloc[-1]
     assert last["decision"] == "approved (manual)" and last["route"] == "M"
@@ -234,7 +234,7 @@ def test_zero_balance_gives_no_budget_note(tmp_path):
         def capital(self):
             return Decimal(0), Decimal(0), []
     said = []
-    it = iter(["y", "1", "cancel"])
+    it = iter(["y", "", "test reason", "1", "cancel"])
     gate = tg.Gate([tg.Account("d", "Demo", "mt5", allow_algo=True)], SETTINGS, CFG, base=tmp_path,
                    prompter=tg.Prompter(lambda q: next(it), said.append), session_factory=lambda a: Broke(a),
                    news_loader=lambda: NO_NEWS)
@@ -247,7 +247,7 @@ def test_red_news_inside_window_blocks_algo(tmp_path):
     news_df = tg.newsmod.parse_events([{"title": "Non-Farm Employment Change", "country": "USD",
                                         "date": (now + pd.Timedelta(minutes=10)).isoformat(), "impact": "High"}], now)
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
-    done, log, said, sessions = run_gate(tmp_path, ["y", "1", "", "a", "CONFIRM"], [acct], news_df=news_df)
+    done, log, said, sessions = run_gate(tmp_path, ["y", "", "test reason", "1", "", "a", "CONFIRM"], [acct], news_df=news_df)
     assert log["decision"].iloc[-1] == "approved (manual)" and sessions[0].mt5.sent == []
     assert any("news blackout" in s for s in said) and "blackout" in log["notes"].iloc[-1]
 
@@ -257,5 +257,32 @@ def test_red_news_for_other_currency_does_not_block(tmp_path):
     news_df = tg.newsmod.parse_events([{"title": "BOJ Policy Rate", "country": "JPY",
                                         "date": (now + pd.Timedelta(minutes=10)).isoformat(), "impact": "High"}], now)
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
-    _, log, _, sessions = run_gate(tmp_path, ["y", "1", "", "a", "CONFIRM"], [acct], news_df=news_df)
+    _, log, _, sessions = run_gate(tmp_path, ["y", "", "test reason", "1", "", "a", "CONFIRM"], [acct], news_df=news_df)
     assert log["decision"].iloc[-1] == "sent (algo)" and sessions[0].mt5.sent
+
+
+# --------------------------------------------------------------- gate-0.3.0 owner rules
+def test_owner_risk_caps_are_half_and_one_and_a_half_percent():
+    assert tg.OWNER_RISK.idea_risk_pct == Decimal("0.005") and tg.OWNER_RISK.portfolio_risk_pct == Decimal("0.015")
+    assert tg.RULES.idea_risk_pct == Decimal("0.02")           # v1.0 research geometry untouched
+    assert bv_allowed(Decimal("100000"), Decimal("0")) == Decimal("500")
+    assert bv_allowed(Decimal("100000"), Decimal("1200")) == Decimal("300")   # 1.5% total open risk
+
+
+def bv_allowed(K, used):
+    import broker_v11_algo as bv
+    return bv.allowed_idea_risk(K, used, tg.OWNER_RISK)
+
+
+def test_fewer_than_three_checks_named_skips(tmp_path):
+    acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
+    done, log, _, sessions = run_gate(tmp_path, ["y", "1 2", "1", "c4"], [acct])
+    assert not done and log.iloc[-1]["decision"].startswith("skipped (fewer than 3")
+
+
+def test_counted_checks_and_reason_logged(tmp_path):
+    acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
+    done, log, _, _ = run_gate(tmp_path, ["y", "C1 C3 C5", "pullback into zone, wrong below 1.1190", "1", "", "a", "CONFIRM"], [acct])
+    notes = log.iloc[-1]["notes"]
+    assert "counted: C1 C3 C5" in notes and "why: pullback into zone" in notes
+    assert "owner read, scanner shows not met: C3" in notes

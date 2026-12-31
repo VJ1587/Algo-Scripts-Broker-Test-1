@@ -1,0 +1,441 @@
+//@version=6
+// =============================================================================
+// Futures Scalp: 1-Min Range Break  (Pine v6 indicator; signals only, no orders)
+// Python source : futures_scalp_scanner.py  range_break(), rsi(), resample_5m(), completed()
+//                 SCALP_CODE_VERSION 0.1.0
+// Config        : scalp_config.yaml  version scalp-cfg-0.3.0 (product profiles)
+//                 (setups.range_break, instruments, indicators.atr_len / rsi_len)
+// MQL5          : mt5/Scripts/Futures_Scalp_One_Minute_Range_Break.mq5
+//                 (generated from mt5/templates/scalp/One_Minute_Range_Break.mql)
+// STATUS        : UNVERIFIED IN TRADINGVIEW. Written without a Pine compiler or runtime.
+//                 Compile in the Pine Editor and compare against Python output before use.
+// -----------------------------------------------------------------------------
+// Chart: 1-MINUTE, continuous front month (ES1!, NQ1!, CL1!, GC1!), back-adjustment off, full
+//   electronic session (Python: tvDatafeed fut_contract=1).
+// Evaluation model: every confirmed 1-minute chart bar is one Python scan with asof = that bar's
+//   close (open + 60 s); k1 = the current chart bar. All scan code and all 5m bucket updates run
+//   only when barstate.isconfirmed.
+// Multi-timeframe method: explicit bucketing, not request.security. Each 1m bar goes to the
+//   5-minute bucket floor(open_time / 5 min) from the Unix epoch, which is Python's
+//   resample_5m(origin="epoch", label="left", closed="left"); a bucket is a completed 5m bar once
+//   bucket open + 5 min <= asof (Python's completed()). request.security with lookahead_off returns
+//   the forming 5m bar on realtime bars, and the one-bar-offset workaround shifts when the 5m bar
+//   appears; bucketing matches Python's asof rule on every bar. With a complete 1m feed the
+//   buckets equal TradingView's native 5m bars that Python reads in live mode.
+// Session / timezone: this setup uses no session boundary (5m buckets are epoch-aligned UTC).
+// Indicators: 5m EMA 9/15/65/200 and RSI on completed buckets; 1m EMA 9/15, RSI and ATR on chart
+//   bars. EMA alpha 2/(n+1) seeded with the mean of the first n values; RSI and ATR Wilder seeded
+//   with the mean of the first n changes / true ranges (scanner.py, rsi()). Hand-written because
+//   ta.* seed differently. Seeds are sequential sums (numpy mean is pairwise).
+// Rule: 5m macro filter per side: close beyond the 9 and 15 EMA, 9 beyond 15, RSI beyond 50 and
+//   beyond its value rsi_slope_bars 5m bars ago. 1m coil: longest run of min_bars..max_bars bars
+//   whose highs (long) / lows (short) vary by no more than flat_ticks x tick (+1e-9) and whose
+//   high-low depth is within max_depth (price units). Coil ending on the previous 1m bar and the
+//   current bar reaching trigger (1 tick beyond) with the 1m micro filter true on the coil's last
+//   bar -> TRIGGERED; else a coil ending on the current bar with the micro filter -> ARMED. Stop 1
+//   tick beyond the other side. Targets = targets_r x risk ticks (risk unrounded, as in Python).
+// Rounding: Instrument.rt() half-even to the rule tick then decimals; risk_ticks / risk_usd
+//   half-even at 1 and 2 decimals.
+// Output fields: status (1 TRIGGERED, 3 ARMED, 0 none), side (+1/-1), entry (stop-limit trigger),
+//   stop, target1, target2, risk_ticks, risk_usd, bar_time_utc; near_ema (1 near, 0 away) from the
+//   note; rsi_5m of the last completed bucket.
+// Alerts: per side and status, fired when the (status, bar_time) key is new. ARMED alerts are
+//   extra (Python toasts only TRIGGERED).
+// Not reproduced: the 600 x 1m / 1,200 x 5m fetch windows (Python seeds EMA/RSI/ATR at the window
+//   start; Pine at the first chart bar or first bucket), bar-count and stale-feed warnings, CSV /
+//   JSON output, toasts, loop. If the 1m feed misses a minute the native 5m feed has, bucket OHLC
+//   can differ from Python's live 5m bars.
+// =============================================================================
+indicator("Futures Scalp 1-Min Range Break", shorttitle="FS 1m Range", overlay=true, max_bars_back=500)
+
+// ---------- Inputs: product profile (scalp_config.yaml instruments) ----------
+string G_PROD = "Product profile (instruments)"
+string productIn = input.string("Auto", "Product", options=["Auto", "ES", "NQ", "CL", "GC", "HG", "MES", "MNQ", "MCL", "MGC", "MHG", "XTIUSD", "XAUUSD", "XCUUSD"], group=G_PROD, tooltip="Auto uses the chart root. scalp-cfg-0.3.0 rule families: XTIUSD (OANDA WTICOUSD) = CL, XAUUSD = GC, XCUUSD and HG = CL rules with the copper tick. Micros (MES, MNQ, MCL, MGC, MHG) use the parent rules and tick_value / 10. CFD risk_usd is for a futures-sized position (1,000 bbl, 100 oz, 25,000 lb), as in Python.")
+float tickES = input.float(0.25, "tick ES", inline="tick1", group=G_PROD)
+float tickNQ = input.float(0.25, "NQ", inline="tick1", group=G_PROD)
+float tickCL = input.float(0.01, "tick CL", inline="tick2", group=G_PROD)
+float tickGC = input.float(0.10, "GC", inline="tick2", group=G_PROD)
+float tvES = input.float(12.50, "tick_value ES", inline="tv1", group=G_PROD)
+float tvNQ = input.float(5.00, "NQ", inline="tv1", group=G_PROD)
+float tvCL = input.float(10.00, "tick_value CL", inline="tv2", group=G_PROD)
+float tvGC = input.float(10.00, "GC", inline="tv2", group=G_PROD)
+float tickCU = input.float(0.0005, "tick HG / XCUUSD", inline="tick3", group=G_PROD)
+float tvCU = input.float(12.50, "tick_value", inline="tick3", group=G_PROD)
+
+// ---------- Inputs: indicators ----------
+string G_IND = "indicators"
+int atrLen = input.int(14, "atr_len", minval=1, group=G_IND)
+int rsiLen = input.int(14, "rsi_len", minval=1, group=G_IND)
+
+// ---------- Inputs: setups.range_break ----------
+string G_SET = "setups.range_break"
+int minBars = input.int(3, "min_bars", minval=1, group=G_SET)
+int maxBars = input.int(15, "max_bars", minval=1, group=G_SET)
+int flatTicks = input.int(2, "flat_ticks", minval=0, group=G_SET)
+float depthES = input.float(5.0, "max_depth ES", inline="dp1", group=G_SET, tooltip="Price units, not ticks")
+float depthNQ = input.float(5.0, "NQ", inline="dp1", group=G_SET)
+float depthCL = input.float(0.50, "max_depth CL", inline="dp2", group=G_SET)
+float depthGC = input.float(5.0, "GC", inline="dp2", group=G_SET)
+float depthCU = input.float(0.03, "max_depth HG / XCUUSD", group=G_SET)
+int rsiSlopeBars = input.int(3, "rsi_slope_bars", minval=1, group=G_SET)
+float nearEmaAtr = input.float(1.0, "near_ema_atr", group=G_SET)
+float targetR1 = input.float(1.0, "targets_r", inline="tr", group=G_SET, tooltip="Second value 0 = no second target")
+float targetR2 = input.float(2.0, "", inline="tr", group=G_SET)
+
+// ---------- Helpers mirroring Python ----------
+roundHalfEven(float x) =>
+    float f = math.floor(x)
+    float diff = x - f
+    diff > 0.5 ? f + 1 : diff < 0.5 ? f : f % 2 == 0 ? f : f + 1
+
+pyRound(float x, int nd) =>
+    float p = math.pow(10, nd)
+    roundHalfEven(x * p) / p
+
+tickDecimals(float tk) =>
+    int d = 0
+    while d < 10 and math.abs(tk * math.pow(10, d) - math.round(tk * math.pow(10, d))) > 1e-9
+        d += 1
+    d
+
+rt(float px, float tk, int dec) =>
+    pyRound(roundHalfEven(px / tk) * tk, dec)
+
+makeSignal(int sgn, float entry, float stop, float t1, float t2, float tk, int dec, float tv) =>
+    float e = rt(entry, tk, dec)
+    float s = na(stop) ? na : rt(stop, tk, dec)
+    float g1 = na(t1) ? na : rt(e + sgn * t1 * tk, tk, dec)
+    float g2 = na(t2) ? na : rt(e + sgn * t2 * tk, tk, dec)
+    float risk = na(s) ? na : pyRound(math.abs(e - s) / tk, 1)
+    float usd = na(risk) ? na : pyRound(risk * tv, 2)
+    [e, s, g1, g2, risk, usd]
+
+pick(string p, float es, float nq, float cl, float gc) =>
+    p == "ES" ? es : p == "NQ" ? nq : p == "CL" ? cl : gc
+
+statusName(int s) =>
+    s == 1 ? "TRIGGERED" : s == 2 ? "AT LEVEL" : s == 3 ? "ARMED" : s == 4 ? "WATCH" : ""
+
+fmtPx(float x) =>
+    na(x) ? "" : str.tostring(x)
+
+// Chart-bar (1m) indicators
+pyEma(float src, int n) =>
+    var int cnt = 0
+    var float acc = 0.0
+    var float val = na
+    cnt += 1
+    if cnt < n
+        acc += src
+    else if cnt == n
+        acc += src
+        val := acc / n
+    else
+        float a = 2.0 / (n + 1)
+        val := a * src + (1 - a) * val
+    val
+
+pyAtr(int n) =>
+    var int cnt = 0
+    var float acc = 0.0
+    var float val = na
+    float tr = math.max(high - low, math.abs(high - close[1]), math.abs(low - close[1]))
+    cnt += 1
+    int t = cnt - 1
+    if t >= 1
+        if t < n
+            acc += tr
+        else if t == n
+            acc += tr
+            val := acc / n
+        else
+            val := ((n - 1) * val + tr) / n
+    val
+
+pyRsi(float src, int n) =>
+    var int cnt = 0
+    var float sumUp = 0.0
+    var float sumDn = 0.0
+    var float au = na
+    var float ad = na
+    float out = na
+    float d = src - src[1]
+    cnt += 1
+    int t = cnt - 1
+    if t >= 1
+        float up = math.max(d, 0)
+        float dn = math.max(-d, 0)
+        if t <= n
+            sumUp += up
+            sumDn += dn
+            if t == n
+                au := sumUp / n
+                ad := sumDn / n
+        else
+            au := ((n - 1) * au + up) / n
+            ad := ((n - 1) * ad + dn) / n
+        if t >= n
+            out := ad == 0 ? 100.0 : 100 - 100 / (1 + au / ad)
+    out
+
+// coil(): longest run ending endOff bars ago with a flat top (sgn 1) / bottom (sgn -1) and the
+// depth limit. Returns [n, top, bottom]. Called on every bar at global scope (history references).
+coil(int endOff, int sgn, int mn, int mx, float flatTol, float depthLim) =>
+    int best = 0
+    float bTop = na
+    float bBot = na
+    float lvHi = na
+    float lvLo = na
+    float hi = na
+    float lo = na
+    int n = 1
+    while n <= mx
+        int o = endOff + n - 1
+        if bar_index - o < 0
+            break
+        float lv = sgn == 1 ? high[o] : low[o]
+        lvHi := na(lvHi) ? lv : math.max(lvHi, lv)
+        lvLo := na(lvLo) ? lv : math.min(lvLo, lv)
+        hi := na(hi) ? high[o] : math.max(hi, high[o])
+        lo := na(lo) ? low[o] : math.min(lo, low[o])
+        if n >= mn
+            if lvHi - lvLo > flatTol or hi - lo > depthLim
+                break
+            best := n
+            bTop := hi
+            bBot := lo
+        n += 1
+    [best, bTop, bBot]
+
+// ---------- Completed 5m bars built from 1m buckets ----------
+type Bars5
+    array<int> t
+    array<float> c
+    array<float> e9
+    array<float> e15
+    array<float> e65
+    array<float> e200
+    array<float> au
+    array<float> ad
+    array<float> rsi
+
+emaPush(array<float> src, array<float> out, int n) =>
+    int sz = array.size(src)
+    float v = na
+    if sz == n
+        float acc = 0.0
+        for i = 0 to n - 1
+            acc += array.get(src, i)
+        v := acc / n
+    else if sz > n
+        float a = 2.0 / (n + 1)
+        v := a * array.get(src, sz - 1) + (1 - a) * array.get(out, sz - 2)
+    array.push(out, v)
+
+rsiPush(array<float> src, array<float> au, array<float> ad, array<float> out, int n) =>
+    int t = array.size(src) - 1
+    float u = na
+    float dn = na
+    float r = na
+    if t == n
+        float sumUp = 0.0
+        float sumDn = 0.0
+        for i = 1 to n
+            float d = array.get(src, i) - array.get(src, i - 1)
+            sumUp += math.max(d, 0)
+            sumDn += math.max(-d, 0)
+        u := sumUp / n
+        dn := sumDn / n
+    else if t > n
+        float d2 = array.get(src, t) - array.get(src, t - 1)
+        u := ((n - 1) * array.get(au, t - 1) + math.max(d2, 0)) / n
+        dn := ((n - 1) * array.get(ad, t - 1) + math.max(-d2, 0)) / n
+    if t >= n
+        r := dn == 0 ? 100.0 : 100 - 100 / (1 + u / dn)
+    array.push(au, u)
+    array.push(ad, dn)
+    array.push(out, r)
+
+finalize5(Bars5 b, int t, float c, int rsiN) =>
+    array.push(b.t, t)
+    array.push(b.c, c)
+    emaPush(b.c, b.e9, 9)
+    emaPush(b.c, b.e15, 15)
+    emaPush(b.c, b.e65, 65)
+    emaPush(b.c, b.e200, 200)
+    rsiPush(b.c, b.au, b.ad, b.rsi, rsiN)
+
+// ---------- Product profile and chart checks ----------
+// scalp-cfg-0.3.0: OANDA CFDs and HG take the futures rule family (XTIUSD = CL, XAUUSD = GC, XCUUSD and HG = CL
+// with the copper tick); micro roots take the parent rules with tick_value / 10.
+string rootIn = productIn == "Auto" ? syminfo.root : productIn
+string root = rootIn == "WTICOUSD" ? "XTIUSD" : rootIn
+bool isMicro = root == "MES" or root == "MNQ" or root == "MCL" or root == "MGC" or root == "MHG"
+string prod = isMicro ? str.substring(root, 1) : root
+bool isCopper = prod == "HG" or prod == "XCUUSD"
+string fam = prod == "XTIUSD" or isCopper ? "CL" : prod == "XAUUSD" ? "GC" : prod
+if fam != "ES" and fam != "NQ" and fam != "CL" and fam != "GC"
+    runtime.error("Product profile: chart root " + syminfo.root + " is not ES, NQ, CL, GC, HG, their micros, XTIUSD (WTICOUSD), XAUUSD or XCUUSD. Pick the product in the inputs.")
+if timeframe.in_seconds() != 60
+    runtime.error("Use a 1-minute chart: range_break() reads completed 1m bars and builds 5m bars from them.")
+float tick = isCopper ? tickCU : pick(fam, tickES, tickNQ, tickCL, tickGC)
+float tickValue = (isCopper ? tvCU : pick(fam, tvES, tvNQ, tvCL, tvGC)) * (isMicro ? 0.1 : 1.0)
+int dec = tickDecimals(tick)
+float maxDepth = isCopper ? depthCU : pick(fam, depthES, depthNQ, depthCL, depthGC)
+float flatTolerance = flatTicks * tick + 1e-9
+
+// ---------- 1m indicators and coils (every bar, global scope) ----------
+float e91 = pyEma(close, 9)
+float e151 = pyEma(close, 15)
+float rsi1 = pyRsi(close, rsiLen)
+float atr1 = pyAtr(atrLen)
+[nL1, topL1, botL1] = coil(1, 1, minBars, maxBars, flatTolerance, maxDepth)
+[nL0, topL0, botL0] = coil(0, 1, minBars, maxBars, flatTolerance, maxDepth)
+[nS1, topS1, botS1] = coil(1, -1, minBars, maxBars, flatTolerance, maxDepth)
+[nS0, topS0, botS0] = coil(0, -1, minBars, maxBars, flatTolerance, maxDepth)
+
+var Bars5 b5 = Bars5.new(array.new<int>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>())
+var int bkt = na
+var float bC = na
+var bool bDone = false
+int bOpen = math.floor(time / 300000) * 300000
+int asof = time + 60000
+
+// ---------- Scan (range_break) ----------
+int status = 0
+int side = 0
+float entry = na
+float stop = na
+float target1 = na
+float target2 = na
+float riskTicks = na
+float riskUsd = na
+float barTime = na
+int nearEma = na
+string noteTxt = ""
+
+if barstate.isconfirmed
+    // 1) bucket this 1m bar (only the close is needed for the 5m rules); complete finished buckets
+    if na(bkt) or bOpen != bkt
+        if not na(bkt) and not bDone
+            finalize5(b5, bkt, bC, rsiLen)
+        bkt := bOpen
+        bC := close
+        bDone := false
+    else
+        bC := close
+    if bOpen + 300000 <= asof and not bDone
+        finalize5(b5, bkt, bC, rsiLen)
+        bDone := true
+    // 2) scan
+    int k5 = array.size(b5.c) - 1
+    if k5 >= 20 and bar_index >= 20 and k5 - rsiSlopeBars >= 0
+        float c5 = array.get(b5.c, k5)
+        float m9 = array.get(b5.e9, k5)
+        float m15 = array.get(b5.e15, k5)
+        float m65 = array.get(b5.e65, k5)
+        float m200 = array.get(b5.e200, k5)
+        float r5 = array.get(b5.rsi, k5)
+        float r5p = array.get(b5.rsi, k5 - rsiSlopeBars)
+        int sd = 1
+        while sd >= -1
+            bool macro = sd * (c5 - m9) > 0 and sd * (c5 - m15) > 0 and sd * (m9 - m15) > 0 and sd * (r5 - 50) > 0 and sd * (r5 - r5p) > 0
+            if macro
+                string conf = "9+15" + (not na(m65) and sd * (c5 - m65) > 0 ? "+65" : "") + (not na(m200) and sd * (c5 - m200) > 0 ? "+200" : "")
+                bool emitted = false
+                // Coil that ended on the previous 1m bar and broke on this one -> TRIGGERED
+                int nT = sd == 1 ? nL1 : nS1
+                if nT > 0
+                    float topT = sd == 1 ? topL1 : topS1
+                    float botT = sd == 1 ? botL1 : botS1
+                    float trigT = sd == 1 ? topT + tick : botT - tick
+                    float stopT = sd == 1 ? botT - tick : topT + tick
+                    bool hit = sd == 1 ? high >= trigT : low <= trigT
+                    bool microEnd = sd * (close[1] - e91[1]) > 0 and sd * (close[1] - e151[1]) > 0 and sd * (rsi1[1] - 50) > 0
+                    if hit and microEnd
+                        float rT = math.abs(trigT - stopT) / tick
+                        [e1, s1, g11, g21, rk1, u1] = makeSignal(sd, trigT, stopT, targetR1 * rT, targetR2 > 0 ? targetR2 * rT : na, tick, dec, tickValue)
+                        float nearT = math.abs((sd == 1 ? botT : topT) - e91[1])
+                        bool isNearT = not na(atr1) and nearT <= nearEmaAtr * atr1
+                        status := 1
+                        side := sd
+                        entry := e1
+                        stop := s1
+                        target1 := g11
+                        target2 := g21
+                        riskTicks := rk1
+                        riskUsd := u1
+                        barTime := time
+                        nearEma := isNearT ? 1 : 0
+                        noteTxt := str.tostring(nT) + "-bar 1m flat " + (sd == 1 ? "top" : "bottom") + ", depth " + str.tostring((topT - botT) / tick, "#") + " ticks; " + (isNearT ? "near EMAs" : "away from EMAs") + " (" + str.tostring(nearT / tick, "#") + " ticks to 1m 9 EMA); 5m confluence " + conf + " EMA; targets are 1R/2R [IMPL]"
+                        emitted := true
+                // Coil intact through this bar -> ARMED
+                int nA = sd == 1 ? nL0 : nS0
+                if not emitted and nA > 0
+                    bool microNow = sd * (close - e91) > 0 and sd * (close - e151) > 0 and sd * (rsi1 - 50) > 0
+                    if microNow
+                        float topA = sd == 1 ? topL0 : topS0
+                        float botA = sd == 1 ? botL0 : botS0
+                        float trigA = sd == 1 ? topA + tick : botA - tick
+                        float stopA = sd == 1 ? botA - tick : topA + tick
+                        float rA = math.abs(trigA - stopA) / tick
+                        [e2, s2, g12, g22, rk2, u2] = makeSignal(sd, trigA, stopA, targetR1 * rA, targetR2 > 0 ? targetR2 * rA : na, tick, dec, tickValue)
+                        float nearA = math.abs((sd == 1 ? botA : topA) - e91)
+                        bool isNearA = not na(atr1) and nearA <= nearEmaAtr * atr1
+                        status := 3
+                        side := sd
+                        entry := e2
+                        stop := s2
+                        target1 := g12
+                        target2 := g22
+                        riskTicks := rk2
+                        riskUsd := u2
+                        barTime := time
+                        nearEma := isNearA ? 1 : 0
+                        noteTxt := str.tostring(nA) + "-bar 1m flat " + (sd == 1 ? "top" : "bottom") + ", depth " + str.tostring((topA - botA) / tick, "#") + " ticks; " + (isNearA ? "near EMAs" : "away from EMAs") + " (" + str.tostring(nearA / tick, "#") + " ticks to 1m 9 EMA); 5m confluence " + conf + " EMA; targets are 1R/2R [IMPL]"
+            sd -= 2
+
+int nb5 = array.size(b5.c)
+float rsi5Last = nb5 > 0 ? array.get(b5.rsi, nb5 - 1) : na
+
+// ---------- Plots named like the Python Signal fields ----------
+plot(status, "status", display=display.data_window)
+plot(side, "side", display=display.data_window)
+plot(entry, "entry", color=color.aqua, style=plot.style_circles, linewidth=2, display=display.pane + display.data_window)
+plot(stop, "stop", color=color.red, style=plot.style_cross, display=display.pane + display.data_window)
+plot(target1, "target1", color=color.lime, style=plot.style_circles, display=display.data_window)
+plot(target2, "target2", display=display.data_window)
+plot(riskTicks, "risk_ticks", display=display.data_window)
+plot(riskUsd, "risk_usd", display=display.data_window)
+plot(barTime, "bar_time_utc", display=display.data_window)
+plot(nearEma, "near_ema", display=display.data_window)
+plot(rsi5Last, "rsi_5m", display=display.data_window)
+plot(e91, "ema9_1m", color=color.new(color.orange, 40), display=display.pane + display.data_window)
+plot(e151, "ema15_1m", color=color.new(color.purple, 40), display=display.pane + display.data_window)
+
+plotshape(status == 1 and side == 1, "Long TRIGGERED", shape.triangleup, location.belowbar, color=color.green, size=size.small, text="RB L", display=display.pane)
+plotshape(status == 1 and side == -1, "Short TRIGGERED", shape.triangledown, location.abovebar, color=color.red, size=size.small, text="RB S", display=display.pane)
+
+// ---------- Alerts: new (status, bar_time) keys per side ----------
+var float lastKeyL = 0.0
+var float lastKeyS = 0.0
+float key = status > 0 ? status * 1e13 + barTime : 0.0
+bool newL = status > 0 and side == 1 and key != lastKeyL
+bool newS = status > 0 and side == -1 and key != lastKeyS
+if status > 0 and side == 1
+    lastKeyL := key
+if status > 0 and side == -1
+    lastKeyS := key
+alertcondition(newL and status == 1, "1m Range Break long TRIGGERED", 'Futures scalp 1m Range Break: long TRIGGERED on {{ticker}}, buy stop limit {{plot("entry")}}, stop {{plot("stop")}}.')
+alertcondition(newS and status == 1, "1m Range Break short TRIGGERED", 'Futures scalp 1m Range Break: short TRIGGERED on {{ticker}}, sell stop limit {{plot("entry")}}, stop {{plot("stop")}}.')
+alertcondition(newL and status == 3, "1m Range Break long ARMED", 'Futures scalp 1m Range Break: long ARMED on {{ticker}}, buy stop limit {{plot("entry")}}.')
+alertcondition(newS and status == 3, "1m Range Break short ARMED", 'Futures scalp 1m Range Break: short ARMED on {{ticker}}, sell stop limit {{plot("entry")}}.')
+
+// ---------- Panel: last confirmed scan ----------
+var string panelText = "No scan yet"
+if barstate.isconfirmed and (barstate.islastconfirmedhistory or barstate.isrealtime)
+    string row = status == 0 ? "no setup" : statusName(status) + "  " + (side == 1 ? "long  Buy Stop Limit" : "short  Sell Stop Limit") + "  entry " + fmtPx(entry) + "  stop " + fmtPx(stop) + "  targets " + fmtPx(target1) + (na(target2) ? "" : ", " + fmtPx(target2)) + "  risk " + fmtPx(riskTicks) + "t $" + fmtPx(riskUsd) + "  bar " + str.format_time(time, "yyyy-MM-dd HH:mm", "UTC") + "Z\n" + noteTxt
+    panelText := "1m Range Break " + root + "  (" + str.tostring(nb5) + " completed 5m buckets)\n" + row
+var table panel = table.new(position.top_right, 1, 1, bgcolor=color.new(color.black, 15))
+if barstate.islast
+    table.cell(panel, 0, 0, panelText, text_color=color.white, text_size=size.small, text_halign=text.align_left)

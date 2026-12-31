@@ -1,0 +1,542 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//
+// Fibonacci Confluence Swing/Position Setup  fcs-1.0.0 (December 9, 2026). Owner playbook; Python source of
+// truth: ../../fib_swing/engine.py (decision Work/dev/decisions/0010). Swing structure msema-1, copied unchanged
+// from ../kl_fib/kl_fib_confluence_setup_v2_1_0.pine (f_swings, f_revs).
+//
+// Use on a 1H, 2H (default) or 4H chart. Swing trades run days to 2 weeks; for prop evaluations use the 1H with
+// the same confluences.
+//   Daily bias     Daily main-swing structure (HH + HL up, LH + LL down); ranging = no setup.
+//   Leg            swing to swing on this chart's main swings: long A = the swing low before B = the latest swing
+//                  high (shorts mirror). No minimum size.
+//   Zone           the pullback reaches the 50% or deeper (61.8, 78.6, beyond: no limit on the fib levels).
+//                  The entry bar itself must reach the 50%.
+//   Invalidation   structure only: a close beyond A kills the leg. A close beyond B = B broke before entry.
+//                  A Daily bias change pauses the leg.
+//   Confluences    any 3 of 5: Fibonacci (the 50%+ touch), key support/resistance (psych box or an earlier main
+//                  swing in the 50-61.8 band), reversal candle, EMA 20/50 bounce (wick through within 3 bars, close
+//                  back on the trend side), structure break (close beyond the pullback's last internal swing).
+//   Entry          bar close; must be inside the stop. Stop below the 61.8 (+ buffer, FX 3 pips).
+//   TP1            the nearer of -27% and the next major psychological level: partial (50%), stop to breakeven.
+//   TP2            -61.8% for the rest. Structure exit: a lower high (uptrend) / higher low (downtrend) after entry.
+//   Notes          never enter before major news (check the calendar); JPY pairs move in Asia, EUR/USD and the
+//                  other non-JPY pairs in London and New York. Preferred: EURUSD, GBPUSD, XAUUSD, GBPAUD, AUDUSD.
+//
+// Known differences from the Python engine: one open trade at a time here (Python manages several); the Daily
+// bias is the last CLOSED Daily bar (Python uses the Daily bar that closes with the chart bar).
+// Compiles in TradingView (validator, 2026-12-09: 0 errors, 2 cosmetic inline-input warnings). Not parity-checked
+// against the Python engine bar by bar yet. Nothing here places orders.
+
+//@version=6
+indicator("Fib Confluence Swing/Position Setup fcs-1.0.0 (msema-1)", shorttitle = "FCS-1", overlay = true,
+     max_boxes_count = 100, max_lines_count = 500, max_labels_count = 500, max_bars_back = 1000)
+
+// ─────────────────────────────────────────────────────────── 1 · Key levels
+grpLv = "1 · Key levels"
+preset      = input.string("Auto", "Instrument preset", options = ["Auto", "FX", "Gold", "Custom"], display = display.none, group = grpLv)
+fxMajorPips = input.float(500, "FX major step (pips)", minval = 1, display = display.none, group = grpLv)
+fxMidPips   = input.float(250, "FX mid step (pips)", minval = 1, display = display.none, group = grpLv)
+fxHalfPips  = input.float(15, "FX box half-width (pips)", minval = 0, display = display.none, group = grpLv)
+fxStopPips  = input.float(3, "FX stop buffer below the 61.8 (pips)", minval = 0, display = display.none, group = grpLv, tooltip = "The scanner's trade_plan stop buffer: FX 0.0003, JPY 0.03.")
+goldMajor   = input.float(100, "Gold major step ($)", minval = 1, display = display.none, group = grpLv)
+goldMid     = input.float(50, "Gold mid step ($)", minval = 1, display = display.none, group = grpLv)
+goldHalf    = input.float(10, "Gold major box half-width ($)", minval = 0, display = display.none, group = grpLv)
+goldHalfMid = input.float(8, "Gold mid box half-width ($)", minval = 0, display = display.none, group = grpLv)
+goldStop    = input.float(1.0, "Gold stop buffer ($)", minval = 0, display = display.none, group = grpLv)
+cMajor      = input.float(100, "Custom major step (price)", minval = 0.00001, display = display.none, group = grpLv)
+cMid        = input.float(50, "Custom mid step (price)", minval = 0.00001, display = display.none, group = grpLv)
+cHalf       = input.float(1, "Custom box half-width (price)", minval = 0, display = display.none, group = grpLv)
+cStop       = input.float(0, "Custom stop buffer (price)", minval = 0, display = display.none, group = grpLv)
+
+// ─────────────────────────────────────────────────────────── 2 · Playbook
+grpP = "2 · Playbook"
+tfBias    = input.timeframe("D", "Bias timeframe", display = display.none, group = grpP)
+zoneLvl   = input.float(0.5, "Zone starts at (retracement)", minval = 0.236, maxval = 0.786, step = 0.001, display = display.none, group = grpP)
+stopLvl   = input.float(0.618, "Stop below (retracement)", minval = 0.5, maxval = 1.0, step = 0.001, display = display.none, group = grpP)
+tolPips   = input.float(3, "Fib touch tolerance (pips)", minval = 0, display = display.none, group = grpP)
+minConf   = input.int(3, "Min confluences (of 5)", minval = 1, maxval = 5, display = display.none, group = grpP)
+ema1Len   = input.int(20, "MA bounce EMA 1", minval = 1, display = display.none, group = grpP, inline = "ema")
+ema2Len   = input.int(50, "EMA 2", minval = 1, display = display.none, group = grpP, inline = "ema")
+emaLook   = input.int(3, "MA bounce within (bars)", minval = 1, maxval = 20, display = display.none, group = grpP)
+partPct   = input.float(50, "Partial at TP1 (%)", minval = 0, maxval = 100, display = display.none, group = grpP, tooltip = "Playbook: 50-75%.")
+
+// ─────────────────────────────────────────────────────────── Structure levels (msema-1)
+grpM  = "Structure levels (msema-1)"
+LV_MAIN = "Main"
+LV_INT  = "Internal"
+M_ATR = "ATR Only"
+M_FIX = "Fixed Only"
+M_MAX = "Max of ATR/Fixed"
+eqTolTicks = input.int(5, "Equal high/low tolerance (ticks)", minval = 0, display = display.none, group = grpM)
+tickIn     = input.float(0, "Structure tick (0 = auto)", minval = 0, display = display.none, group = grpM)
+iLeft      = input.int(2, "Internal left bars", minval = 1, display = display.none, group = grpM)
+iRight     = input.int(2, "Internal right bars", minval = 1, display = display.none, group = grpM)
+iUseAtr    = input.bool(true, "Internal use ATR", display = display.none, group = grpM)
+iAtrLen    = input.int(14, "Internal ATR length", minval = 1, display = display.none, group = grpM)
+iAtrMult   = input.float(1.0, "Internal ATR multiplier", minval = 0, step = 0.1, display = display.none, group = grpM)
+iFixTicks  = input.int(5, "Internal fixed ticks", minval = 0, display = display.none, group = grpM)
+iMode      = input.string(M_MAX, "Internal confirmation mode", options = [M_ATR, M_FIX, M_MAX], display = display.none, group = grpM)
+mLeft      = input.int(4, "Main left bars", minval = 1, display = display.none, group = grpM)
+mRight     = input.int(4, "Main right bars", minval = 1, display = display.none, group = grpM)
+mUseAtr    = input.bool(true, "Main use ATR", display = display.none, group = grpM)
+mAtrLen    = input.int(14, "Main ATR length", minval = 1, display = display.none, group = grpM)
+mAtrMult   = input.float(1.5, "Main ATR multiplier", minval = 0, step = 0.1, display = display.none, group = grpM)
+mFixTicks  = input.int(10, "Main fixed ticks", minval = 0, display = display.none, group = grpM)
+mMode      = input.string(M_MAX, "Main confirmation mode", options = [M_ATR, M_FIX, M_MAX], display = display.none, group = grpM)
+
+// ─────────────────────────────────────────────────────────── Display
+grpD = "Display"
+showTable = input.bool(true, "Show checklist table", display = display.none, group = grpD)
+tablePos  = input.string("Bottom left", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], display = display.none, group = grpD)
+showLevels = input.bool(true, "Draw the armed leg's levels", display = display.none, group = grpD)
+colBull   = input.color(color.teal, "Bull", display = display.none, group = grpD, inline = "dc")
+colBear   = input.color(color.red, "Bear", display = display.none, group = grpD, inline = "dc")
+
+// ─────────────────────────────────────────────────────────── Instrument resolution
+isGoldSym = str.contains(syminfo.ticker, "XAU") or str.contains(syminfo.ticker, "GOLD") or syminfo.root == "GC" or syminfo.root == "MGC"
+isFxSym   = syminfo.type == "forex"
+mode      = preset == "Auto" ? (isGoldSym ? "Gold" : isFxSym ? "FX" : "Custom") : preset
+isJpy     = str.contains(syminfo.ticker, "JPY")
+fxPip     = isJpy ? 0.01 : 0.0001
+pip       = mode == "FX" ? fxPip : mode == "Gold" ? 0.1 : syminfo.mintick * 10
+majorStep = mode == "FX" ? fxMajorPips * fxPip : mode == "Gold" ? goldMajor : cMajor
+midStep   = mode == "FX" ? fxMidPips * fxPip : mode == "Gold" ? goldMid : cMid
+half      = mode == "FX" ? fxHalfPips * fxPip : mode == "Gold" ? goldHalf : cHalf
+halfMid   = mode == "Gold" ? goldHalfMid : half
+stopBuf   = mode == "FX" ? fxStopPips * fxPip : mode == "Gold" ? goldStop : cStop
+autoTick  = mode == "FX" ? (isJpy ? 0.001 : 0.00001) : mode == "Gold" ? 0.01 : syminfo.mintick
+structTick = tickIn > 0 ? tickIn : autoTick
+structTol  = eqTolTicks * structTick
+tol        = tolPips * pip
+preferred  = syminfo.ticker == "EURUSD" or syminfo.ticker == "GBPUSD" or syminfo.ticker == "XAUUSD" or syminfo.ticker == "GBPAUD" or syminfo.ticker == "AUDUSD"
+
+f_px(float p) =>
+    str.tostring(p, format.mintick)
+
+// ─────────────────────────────────────────────────────────── msema-1 swings and reversal candles (copied unchanged from ../kl_fib/kl_fib_confluence_setup_v2_1_0.pine)
+f_confDist(float atrK, bool useA, int fixT, float mult, string cMode) =>
+    float fixd = fixT * structTick
+    float ad = na(atrK) ? fixd : atrK * mult
+    float r = cMode == M_ATR ? (useA ? ad : fixd) : cMode == M_FIX ? fixd : (useA ? math.max(ad, fixd) : fixd)
+    math.max(r, structTick)
+
+f_swings(simple string lvl) =>
+    bool   isMain = lvl == LV_MAIN
+    int    L      = isMain ? mLeft : iLeft
+    int    R      = isMain ? mRight : iRight
+    bool   useA   = isMain ? mUseAtr : iUseAtr
+    float  mult   = isMain ? mAtrMult : iAtrMult
+    int    fixT   = isMain ? mFixTicks : iFixTicks
+    string cMode  = isMain ? mMode : iMode
+    float  atrS   = ta.atr(isMain ? mAtrLen : iAtrLen)
+    a = ta.atr(14)
+    // active candidates
+    var bool  hA = false
+    var float hP = na
+    var int   hK = na
+    var int   hT = na
+    var float hD = na
+    var bool  lA = false
+    var float lP = na
+    var int   lK = na
+    var int   lT = na
+    var float lD = na
+    // committed sequence
+    var int   lastSide  = 0
+    var float lastSideP = na
+    var int   lastIdx   = -1
+    var float h1  = na
+    var float h2  = na
+    var float h3  = na
+    var int   h1t = na
+    var int   h1i = na
+    var float l1  = na
+    var float l2  = na
+    var float l3  = na
+    var int   l1t = na
+    var int   l1i = na
+    bool newH = false
+    bool newL = false
+    bool hRep = false
+    bool lRep = false
+    // 1. candidate R bars back, only after the last committed swing
+    if bar_index >= L + R and bar_index - R > lastIdx
+        float ph = high[R]
+        float pl = low[R]
+        bool isH = true
+        bool isL = true
+        for q = 1 to L
+            isH := isH and ph > high[R + q]
+            isL := isL and pl < low[R + q]
+        for q = 1 to R
+            isH := isH and ph >= high[R - q]
+            isL := isL and pl <= low[R - q]
+        float dist = f_confDist(atrS[R], useA, fixT, mult, cMode)
+        if isH and (not hA or ph >= hP)
+            hA := true
+            hP := ph
+            hK := bar_index - R
+            hT := time[R]
+            hD := dist
+        if isL and (not lA or pl <= lP)
+            lA := true
+            lP := pl
+            lK := bar_index - R
+            lT := time[R]
+            lD := dist
+    // 2. high candidate: cancelled by a higher high, confirmed by a low hD below it
+    if hA
+        if high > hP
+            hA := false
+        else if low <= hP - hD
+            if lastSide != 1 or hP > lastSideP
+                if lastSide != 1
+                    h3 := h2
+                    h2 := h1
+                else
+                    hRep := true
+                h1  := hP
+                h1t := hT
+                h1i := hK
+                newH := true
+                lastSide  := 1
+                lastSideP := hP
+                lastIdx   := hK
+                if lA and lK <= hK
+                    lA := false
+            hA := false
+    // 3. low candidate, after the high
+    if lA
+        if low < lP
+            lA := false
+        else if high >= lP + lD
+            if lastSide != -1 or lP < lastSideP
+                if lastSide != -1
+                    l3 := l2
+                    l2 := l1
+                else
+                    lRep := true
+                l1  := lP
+                l1t := lT
+                l1i := lK
+                newL := true
+                lastSide  := -1
+                lastSideP := lP
+                lastIdx   := lK
+                if hA and hK <= lK
+                    hA := false
+            lA := false
+    int s = 0
+    if h1 - h2 > structTol and l1 - l2 > structTol and close >= l1
+        s := 1
+    else if h2 - h1 > structTol and l2 - l1 > structTol and close <= h1
+        s := -1
+    [s, h1, h2, h3, l1, l2, l3, h1t, l1t, a, newH, newL, h1i, l1i, hRep, lRep]
+
+// Reversal candles: names of the bullish / bearish pattern that closed on this bar, "" if none
+f_revs() =>
+    b  = math.abs(close - open)
+    r  = high - low
+    uw = high - math.max(open, close)
+    lw = math.min(open, close) - low
+    bE = close > open and close[1] < open[1] and close >= open[1] and open <= close[1] and b > b[1]
+    sE = close < open and close[1] > open[1] and close <= open[1] and open >= close[1] and b > b[1]
+    hm = r > 0 and lw >= 2 * b and lw >= 0.6 * r and uw <= 0.25 * r
+    ss = r > 0 and uw >= 2 * b and uw >= 0.6 * r and lw <= 0.25 * r
+    ms = close[2] < open[2] and b[2] >= 0.5 * r[2] and b[1] <= 0.3 * b[2] and close > open and close >= (open[2] + close[2]) / 2
+    es = close[2] > open[2] and b[2] >= 0.5 * r[2] and b[1] <= 0.3 * b[2] and close < open and close <= (open[2] + close[2]) / 2
+    [bE ? "Bullish engulfing" : ms ? "Morning star" : hm ? "Hammer" : "", sE ? "Bearish engulfing" : es ? "Evening star" : ss ? "Shooting star" : ""]
+
+// ─────────────────────────────────────────────────────────── Structure on this chart and the Daily bias
+f_dtrend() =>
+    [s, h1, h2, h3, l1, l2, l3, h1t, l1t, a, nH, nL, h1i, l1i, hR, lR] = f_swings(LV_MAIN)
+    s[1]
+
+dTrend = request.security(syminfo.tickerid, tfBias, f_dtrend(), lookahead = barmerge.lookahead_on)
+[cS, mH1, mH2, mH3, mL1, mL2, mL3, mH1t, mL1t, mA, mNewH, mNewL, mH1i, mL1i, mHRep, mLRep] = f_swings(LV_MAIN)
+[iS, iH1, iH2, iH3, iL1, iL2, iL3, iH1t, iL1t, iA, iNewH, iNewL, iH1i, iL1i, iHRep, iLRep] = f_swings(LV_INT)
+[bullName, bearName] = f_revs()
+ema1 = ta.ema(close, ema1Len)
+ema2 = ta.ema(close, ema2Len)
+
+// main swings committed so far (price, bar index of the extreme): key S/R from earlier swings
+var array<float> swP = array.new<float>()
+var array<int>   swK = array.new<int>()
+if mNewH
+    array.push(swP, mH1)
+    array.push(swK, mH1i)
+if mNewL
+    array.push(swP, mL1)
+    array.push(swK, mL1i)
+if array.size(swP) > 60
+    array.shift(swP)
+    array.shift(swK)
+
+f_lv(float a, float b, float r) =>
+    b - r * (b - a)
+
+// a psychological box (major or mid) overlapping [lo, hi]
+f_gridHit(float lo, float hi) =>
+    string txt = ""
+    float k = math.floor((lo - half) / midStep)
+    while k * midStep <= hi + half
+        float lvl = k * midStep
+        bool major = math.abs(lvl / majorStep - math.round(lvl / majorStep)) < 0.000001
+        float hw = major ? half : halfMid
+        if lvl + hw >= lo and lvl - hw <= hi
+            txt := txt + (txt == "" ? "" : ", ") + (major ? "major " : "mid ") + f_px(lvl)
+        k += 1
+    txt
+
+// an earlier main swing (before B, not A or B) inside the band +/- the box half-width: the last 8 such swings
+f_oldSwing(float lo, float hi, int bk, float a, float b) =>
+    string txt = ""
+    int n = 0
+    int i = array.size(swP) - 1
+    while i >= 0 and n < 8
+        if array.get(swK, i) < bk
+            float p = array.get(swP, i)
+            if p != a and p != b
+                n += 1
+                if p >= lo - half and p <= hi + half
+                    txt := txt + (txt == "" ? "" : ", ") + f_px(p)
+        i -= 1
+    txt
+
+f_session() =>
+    int hh = hour(time_close - 1, "UTC")
+    string s = ""
+    if hh < 9
+        s := "Asia"
+    if hh >= 7 and hh < 16
+        s := s + (s == "" ? "" : "+") + "London"
+    if hh >= 12 and hh < 21
+        s := s + (s == "" ? "" : "+") + "New York"
+    s == "" ? "off-hours" : s
+
+f_sessionOk(string s) =>
+    isJpy ? str.contains(s, "Asia") : (str.contains(s, "London") or str.contains(s, "New York"))
+
+// ─────────────────────────────────────────────────────────── State
+// armed leg
+var int   lgDir   = 0
+var float lgA     = na
+var float lgB     = na
+var int   lgBk    = na
+var int   lgStart = na
+var int   fs      = 0      // 0 waiting, 1 zone, 2 entered, -1 structure broken, -4 B broken, -5 bias changed
+var bool  zoneHit = false
+var float deep    = 0.0
+var int   conf    = 0
+var string confTxt = ""
+var string lastId = ""
+var string tradedId = ""
+// one open trade
+var int   tDir = 0
+var int   tFs  = 0         // 2 live, 3 TP1 hit, 4 TP2, 5 breakeven, 6 structure exit, -2 stop
+var float tEntry = na
+var float tStop  = na
+var float tTp1   = na
+var float tTp2   = na
+var float tRef   = na
+var int   tBar   = na
+var bool  tLH    = false
+var string tTxt  = ""
+
+bool sigLong  = false
+bool sigShort = false
+bool exitAlert = false
+string sigMsg = ""
+
+if barstate.isconfirmed
+    // structure exit reference for the open trade
+    if tFs == 2 or tFs == 3
+        if tDir == 1 and mNewH and mH1i > tBar
+            if mH1 < tRef - structTol
+                tLH := true
+            else if mH1 > tRef
+                tRef := mH1
+        if tDir == -1 and mNewL and mL1i > tBar
+            if mL1 > tRef + structTol
+                tLH := true
+            else if mL1 < tRef
+                tRef := mL1
+    // 1. manage the open trade
+    if (tFs == 2 or tFs == 3) and bar_index > tBar
+        float stp = tFs == 3 ? tEntry : tStop
+        bool stopHit = tDir == 1 ? low <= stp : high >= stp
+        bool tp1Hit  = tDir == 1 ? high >= tTp1 : low <= tTp1
+        bool tp2Hit  = tDir == 1 ? high >= tTp2 : low <= tTp2
+        int old = tFs
+        if stopHit
+            tFs := tFs == 2 ? -2 : 5
+        else if tFs == 2 and tp1Hit
+            tFs := tp2Hit ? 4 : 3
+        else if tFs == 3 and tp2Hit
+            tFs := 4
+        if (tFs == 2 or tFs == 3) and tLH
+            tFs := 6
+        if tFs != old
+            exitAlert := tFs != 3
+            string what = tFs == 3 ? "TP1: take " + str.tostring(partPct, "#") + "% partial, stop to breakeven" : tFs == 4 ? "TP2 hit" : tFs == 5 ? "stopped at breakeven" : tFs == 6 ? "structure exit (" + (tDir == 1 ? "lower high" : "higher low") + ")" : "stopped below 61.8"
+            label.new(bar_index, tDir == 1 ? high : low, what, style = tDir == 1 ? label.style_label_down : label.style_label_up,
+                 color = color.new(tFs == 3 or tFs == 4 ? color.green : color.gray, 20), textcolor = color.white, size = size.small)
+
+    // 2. the armed leg on this bar
+    if lgDir != 0 and (fs == 0 or fs == 1 or fs == -5) and bar_index > lgStart
+        int d = lgDir
+        if dTrend != d
+            fs := -5
+        else
+            if fs == -5
+                fs := zoneHit ? 1 : 0
+            if (d == 1 and close < lgA) or (d == -1 and close > lgA)
+                fs := -1
+            else if (d == 1 and close > lgB) or (d == -1 and close < lgB)
+                fs := -4
+            else
+                float ext = d == 1 ? low : high
+                float l50 = f_lv(lgA, lgB, zoneLvl)
+                float l618 = f_lv(lgA, lgB, 0.618)
+                float depth = d * (lgB - ext) / (d * (lgB - lgA))
+                deep := math.max(deep, depth)
+                bool atZone = d == 1 ? ext <= l50 + tol : ext >= l50 - tol
+                if atZone
+                    zoneHit := true
+                    fs := 1
+                    float lo = math.min(l50, l618)
+                    float hi = math.max(l50, l618)
+                    string gridTxt = f_gridHit(lo, hi)
+                    string swTxt = f_oldSwing(lo, hi, lgBk, lgA, lgB)
+                    bool cKey = gridTxt != "" or swTxt != ""
+                    string cName = d == 1 ? bullName : bearName
+                    bool cCandle = cName != ""
+                    bool b1 = false
+                    bool b2 = false
+                    for q = 0 to emaLook - 1
+                        b1 := b1 or (d == 1 ? low[q] <= ema1[q] : high[q] >= ema1[q])
+                        b2 := b2 or (d == 1 ? low[q] <= ema2[q] : high[q] >= ema2[q])
+                    b1 := b1 and (d == 1 ? close > ema1 : close < ema1)
+                    b2 := b2 and (d == 1 ? close > ema2 : close < ema2)
+                    bool cMa = b1 or b2
+                    bool cMsb = d == 1 ? (not na(iH1i) and iH1i > lgBk and close > iH1) : (not na(iL1i) and iL1i > lgBk and close < iL1)
+                    conf := 1 + (cKey ? 1 : 0) + (cCandle ? 1 : 0) + (cMa ? 1 : 0) + (cMsb ? 1 : 0)
+                    confTxt := "fib " + str.tostring(depth * 100, "#.#") + "%" + (cKey ? " · key " + gridTxt + (gridTxt != "" and swTxt != "" ? "; " : "") + (swTxt != "" ? "old swing " + swTxt : "") : "") + (cCandle ? " · " + cName : "") + (cMa ? " · EMA" + (b1 ? " " + str.tostring(ema1Len) : "") + (b2 ? " " + str.tostring(ema2Len) : "") : "") + (cMsb ? " · structure break" : "")
+                    float sl = f_lv(lgA, lgB, stopLvl) - d * stopBuf
+                    if conf >= minConf and (d == 1 ? close > sl : close < sl) and tFs != 2 and tFs != 3
+                        float ext27 = f_lv(lgA, lgB, -0.27)
+                        float nm = d == 1 ? (math.floor(close / majorStep) + 1) * majorStep : (math.ceil(close / majorStep) - 1) * majorStep
+                        bool useNm = d * (nm - close) > 0 and d * (nm - ext27) < 0
+                        tDir   := d
+                        tFs    := 2
+                        tEntry := close
+                        tStop  := sl
+                        tTp1   := useNm ? nm : ext27
+                        tTp2   := f_lv(lgA, lgB, -0.618)
+                        tRef   := lgB
+                        tBar   := bar_index
+                        tLH    := false
+                        fs     := 2
+                        tradedId := lastId
+                        float rr = d * (tTp1 - close) / math.abs(close - sl)
+                        string sess = f_session()
+                        tTxt := (d == 1 ? "FCS LONG " : "FCS SHORT ") + str.tostring(conf) + "/5" + (preferred ? " ★" : "") + "\n" + confTxt + "\nentry " + f_px(close) + "  SL " + f_px(sl) + "\nTP1 " + f_px(tTp1) + (useNm ? " (major level)" : " (-27%)") + "  TP2 " + f_px(tTp2) + "\nR " + str.tostring(rr, "#.##") + (rr < 3 ? " CAUTION below 1:3" : "") + "\n" + sess + (f_sessionOk(sess) ? "" : " (outside active session)") + "\nCheck the calendar: no entry before major news"
+                        sigLong := d == 1
+                        sigShort := d == -1
+                        sigMsg := tTxt
+                        label.new(bar_index, d == 1 ? low : high, tTxt, style = d == 1 ? label.style_label_up : label.style_label_down,
+                             color = color.new(d == 1 ? colBull : colBear, 10), textcolor = color.white, size = size.small, textalign = text.align_left)
+
+    // 3. pick up the latest leg at this bar's close
+    if dTrend != 0 and not na(mH1) and not na(mL1)
+        int d = dTrend
+        float A = na
+        float B = na
+        int bk = na
+        if d == 1
+            B := mH1
+            bk := mH1i
+            A := mL1i > mH1i ? mL2 : mL1
+        else
+            B := mL1
+            bk := mL1i
+            A := mH1i > mL1i ? mH2 : mH1
+        string id = str.tostring(d) + "|" + str.tostring(A) + "|" + str.tostring(bk)
+        if not na(A) and not na(B) and id != lastId and id != tradedId and d * (B - A) > 0
+            lastId  := id
+            lgDir   := d
+            lgA     := A
+            lgB     := B
+            lgBk    := bk
+            lgStart := bar_index
+            fs      := 0
+            zoneHit := false
+            deep    := 0.0
+            conf    := 0
+            confTxt := ""
+            int n = bar_index - bk
+            if n > 0 and n < 1000
+                float ext = d == 1 ? low : high
+                bool broke = false
+                for q = 0 to n - 1
+                    ext := d == 1 ? math.min(ext, low[q]) : math.max(ext, high[q])
+                    broke := broke or (d == 1 ? close[q] < A : close[q] > A)
+                if broke
+                    fs := -1
+                else
+                    deep := d * (B - ext) / (d * (B - A))
+                    if deep >= zoneLvl - tol / math.abs(B - A)
+                        zoneHit := true
+                        fs := 1
+
+// ─────────────────────────────────────────────────────────── Drawing: the armed leg's levels
+var array<line>  lvLines  = array.new<line>()
+var array<label> lvLabels = array.new<label>()
+if barstate.islast and showLevels
+    for x in lvLines
+        line.delete(x)
+    for x in lvLabels
+        label.delete(x)
+    array.clear(lvLines)
+    array.clear(lvLabels)
+    if lgDir != 0 and not na(lgBk) and bar_index - lgBk < 4900
+        color cc = lgDir == 1 ? colBull : colBear
+        array<float> rs = array.from(0.5, 0.618, 0.786, -0.27, -0.618)
+        for r in rs
+            float p = f_lv(lgA, lgB, r)
+            array.push(lvLines, line.new(lgBk, p, bar_index + 5, p, color = color.new(cc, r == 0.5 or r == 0.618 ? 0 : 50), width = r == 0.5 or r == 0.618 ? 2 : 1, style = r < 0 ? line.style_dashed : line.style_solid))
+            array.push(lvLabels, label.new(bar_index + 6, p, (r < 0 ? str.tostring(r * 100, "#.#") + "%  " : str.tostring(r * 100, "#.#") + "  ") + f_px(p), style = label.style_none, textcolor = cc, size = size.small))
+        float sl = f_lv(lgA, lgB, stopLvl) - lgDir * stopBuf
+        array.push(lvLines, line.new(lgBk, sl, bar_index + 5, sl, color = color.gray, style = line.style_dotted))
+        array.push(lvLabels, label.new(bar_index + 6, sl, "stop " + f_px(sl), style = label.style_none, textcolor = color.gray, size = size.small))
+
+// ─────────────────────────────────────────────────────────── Table
+f_state(int s) =>
+    s == 0 ? "waiting for the 50%" : s == 1 ? "in the zone, waiting for " + str.tostring(minConf) + " confluences" : s == 2 ? "entered" : s == -1 ? "invalidated: close beyond A" : s == -4 ? "B broken before entry" : s == -5 ? "Daily bias changed" : str.tostring(s)
+
+f_tstate(int s) =>
+    s == 2 ? "LIVE" : s == 3 ? "LIVE, TP1 hit (partial, stop at entry)" : s == 4 ? "TP2 hit" : s == 5 ? "stopped at breakeven" : s == 6 ? "structure exit" : s == -2 ? "stopped below 61.8" : "none"
+
+var table tb = table.new(tablePos == "Top right" ? position.top_right : tablePos == "Bottom right" ? position.bottom_right : tablePos == "Top left" ? position.top_left : position.bottom_left, 2, 8, bgcolor = color.new(color.black, 15), border_width = 1)
+if barstate.islast and showTable
+    table.cell(tb, 0, 0, "FCS-1 " + timeframe.period + (preferred ? " ★ preferred" : ""), text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 0, "Daily " + (dTrend == 1 ? "up" : dTrend == -1 ? "down" : "ranging: no setup"), text_color = dTrend == 1 ? colBull : dTrend == -1 ? colBear : color.gray, text_size = size.small)
+    table.cell(tb, 0, 1, "Leg", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 1, lgDir == 0 ? "none" : (lgDir == 1 ? "long " : "short ") + f_px(lgA) + " → " + f_px(lgB), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 2, "Setup", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 2, f_state(fs) + " · deepest " + str.tostring(deep * 100, "#.#") + "%", text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 3, "Confluences", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 3, str.tostring(conf) + "/5 " + confTxt, text_color = conf >= minConf ? color.lime : color.white, text_size = size.small)
+    table.cell(tb, 0, 4, "Trade", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 4, f_tstate(tFs) + (tFs == 2 or tFs == 3 ? " · entry " + f_px(tEntry) + " SL " + f_px(tFs == 3 ? tEntry : tStop) + " TP1 " + f_px(tTp1) + " TP2 " + f_px(tTp2) : ""), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 5, "Session", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 5, f_session() + (f_sessionOk(f_session()) ? "" : " (not this pair's active session)"), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 6, "News", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 6, "never enter before major news: check the calendar", text_color = color.orange, text_size = size.small)
+
+// ─────────────────────────────────────────────────────────── Alerts
+alertcondition(sigLong, "FCS long", "FCS-1 long signal on {{ticker}} {{interval}} at {{close}}")
+alertcondition(sigShort, "FCS short", "FCS-1 short signal on {{ticker}} {{interval}} at {{close}}")
+alertcondition(exitAlert, "FCS exit", "FCS-1 trade exit / TP on {{ticker}} {{interval}}")
+if sigLong or sigShort
+    alert(sigMsg, alert.freq_once_per_bar_close)

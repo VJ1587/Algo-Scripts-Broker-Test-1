@@ -24,11 +24,24 @@ def bars(h, l, o=None, c=None, start="2026-01-01", freq="4h"):
 
 
 # --------------------------------------------------------------- universe
-def test_universe_has_34_instruments_and_grids():
-    assert len(UNIVERSE) == 34
+def test_universe_has_37_instruments_and_grids():
+    assert len(UNIVERSE) == 37
     assert UNIVERSE["USDJPY"].grid_major == 5.0 and UNIVERSE["USDJPY"].tick == 0.001
     assert UNIVERSE["EURUSD"].grid_major == 0.05 and UNIVERSE["EURUSD"].grid_mid == 0.025
     assert UNIVERSE["CL"].grid_mid == 2.5 and UNIVERSE["GC"].fut_contract == 1
+    cu = UNIVERSE["XCUUSD"]
+    assert cu.asset == "copper" and cu.grid_major == 0.5 and cu.cot == "COPPER" and cu.fut_contract is None
+    assert sc.setup_kind(cu) == "a_only" and sc.uses_weekly(cu) and cu.sentiment_legs == [("COPPER", +1)]
+    hg = UNIVERSE["HG"]
+    assert hg.asset == "copper" and hg.group == "Futures" and hg.fut_contract == 1 and hg.roll == "hg"
+    assert (hg.tv_symbol, hg.tv_exchange, hg.tick) == ("HG", "COMEX", 0.0005) and hg.underlying == cu.underlying
+    nq = UNIVERSE["NQ"]
+    assert nq.asset == "ndx" and nq.grid_major == 500 and nq.grid_mid == 250 and nq.cot == "NDX" and nq.roll == "nq"
+    assert (nq.tv_symbol, nq.tv_exchange, nq.tick) == ("NQ", "CME_MINI", 0.25)
+    assert sc.setup_kind(nq) == "a_only" and sc.uses_weekly(nq) and nq.sentiment_legs == [("SPX", +1)]
+    assert CFG["trade_plan"]["entry_width"]["ndx"] == 20.0 and CFG["cot"]["markets"]["NDX"]["code"] == "209742"
+    assert all("ndx" in w for w in CFG["sentiment"]["theme_weights"].values())
+    assert {"nq", "hg"} <= set(CFG["roll_rules"])
 
 
 # --------------------------------------------------------------- indicators
@@ -45,22 +58,101 @@ def test_atr_seed_uses_first_n_true_ranges():
     assert np.isnan(a[13]) and a[14] == pytest.approx(1.0) and a[19] == pytest.approx(1.0)
 
 
-# --------------------------------------------------------------- pivots
-def test_pivot_strict_and_confirmation_lag():
-    df = bars([1, 2, 5, 2, 1, 1, 1], [0.5, 1, 1, 1, 0.5, 0.4, 0.3])
-    piv = sc.find_pivots(df, 2)
-    hs = [p for p in piv if p.kind == "H"]
-    assert len(hs) == 1 and hs[0].k == 2 and hs[0].confirm == 4
+# --------------------------------------------------------------- structure (msema-1)
+import market_structure as ms  # noqa: E402
+
+T = 0.01                                            # tick for the hand built series below
+INT = ms.level(CFG, "internal")                     # 2 / 2 bars, ATR x 1.0, 5 ticks
+MAIN = ms.level(CFG, "main")                        # 4 / 4 bars, ATR x 1.5, 10 ticks
 
 
-def test_pivot_tie_fails():
-    df = bars([1, 2, 5, 5, 1, 1, 1], [0.9] * 7)
-    assert not [p for p in sc.find_pivots(df, 2) if p.kind == "H"]
+def swings(df, which="internal", tick=T):
+    return sc.find_swings(df, CFG, tick, which)
 
 
-def test_pivot_both_types_discarded():
-    df = bars([1, 1, 9, 1, 1], [5, 5, 0, 5, 5])
-    assert sc.find_pivots(df, 2) == []
+def test_structure_config_is_the_extracted_definition():
+    assert (INT.left_bars, INT.right_bars, INT.atr_length, INT.atr_mult, INT.fixed_ticks, INT.mode) == \
+        (2, 2, 14, 1.0, 5, "Max of ATR/Fixed")
+    assert (MAIN.left_bars, MAIN.right_bars, MAIN.atr_length, MAIN.atr_mult, MAIN.fixed_ticks, MAIN.mode) == \
+        (4, 4, 14, 1.5, 10, "Max of ATR/Fixed")
+    assert ms.structure_cfg(CFG)["equal_tolerance_ticks"] == 5 and "pivot_width" not in CFG["features"]
+    bad = {"structure": {"main": {"mode": "Nearest"}}}
+    with pytest.raises(ValueError):
+        ms.level(bad, "main")
+
+
+def test_confirmation_distance_modes():
+    lv = ms.SwingLevel(2, 2, True, 14, 1.5, 10, "Max of ATR/Fixed")
+    assert ms.confirmation_distance(1.0, lv, T) == pytest.approx(1.5)                     # ATR wins
+    assert ms.confirmation_distance(0.01, lv, T) == pytest.approx(0.10)                   # fixed wins
+    assert ms.confirmation_distance(float("nan"), lv, T) == pytest.approx(0.10)           # no ATR yet: fixed
+    atr_only = ms.SwingLevel(2, 2, True, 14, 1.5, 10, "ATR Only")
+    assert ms.confirmation_distance(0.01, atr_only, T) == pytest.approx(0.015)
+    fixed_only = ms.SwingLevel(2, 2, True, 14, 1.5, 10, "Fixed Only")
+    assert ms.confirmation_distance(5.0, fixed_only, T) == pytest.approx(0.10)
+    no_atr = ms.SwingLevel(2, 2, False, 14, 1.5, 0, "ATR Only")
+    assert ms.confirmation_distance(5.0, no_atr, T) == pytest.approx(T)                   # never below one tick
+
+
+def test_candidate_strict_left_ties_right_and_confirms_on_the_move_away():
+    # bar 2 is the high: strictly above bars 0-1, level with bar 3 (allowed on the right). Bar 3 is not a
+    # candidate (tie on its left). No ATR yet, so 5 ticks (0.05) confirm: lows 4.97 / 4.96 are not enough,
+    # bar 6 (low 4.0) confirms. The swing is usable from bar 6, four bars after the high.
+    h = [1, 2, 5, 5, 4, 3, 2]
+    l = [0.5, 1.5, 4.98, 4.98, 4.97, 4.96, 4.0]
+    hs = [p for p in swings(bars(h, l)) if p.kind == "H"]
+    assert [(p.k, p.price, p.confirm) for p in hs] == [(2, 5.0, 6)]
+
+
+def test_atr_sets_the_confirmation_distance():
+    h = [1, 2, 5, 5, 4, 3, 2, 1]
+    l = [0.5, 1.5, 4.98, 4.98, 4.97, 4.96, 4.2, 3.9]
+    df = bars(h, l)
+    one = np.ones(len(h))                                # ATR 1.0 at the pivot: internal needs a 1.0 move
+    hs = [p for p in ms.find_swings(df["high"].values, df["low"].values, df["close"].values, T, INT, one)
+          if p.kind == "H"]
+    assert [(p.k, p.confirm) for p in hs] == [(2, 7)]    # 4.2 is not 1.0 below 5.0; 3.9 is
+
+
+def test_new_extreme_cancels_the_candidate():
+    # bar 2 (5.0) is a candidate from bar 4 but bar 5 trades above it before a 0.05 drop: cancelled.
+    # Bar 5 (5.2) becomes the high. The old strict 2 bar pivot would have kept bar 2.
+    h = [1, 2, 5, 4.9, 4.9, 5.2, 4.0, 3.0, 2.0]
+    l = [0.5, 1.5, 4.97, 4.97, 4.97, 4.97, 3.9, 2.9, 1.9]
+    hs = [p for p in swings(bars(h, l)) if p.kind == "H"]
+    assert [(p.k, p.price, p.confirm) for p in hs] == [(5, 5.2, 7)]
+
+
+def test_main_needs_four_bars_each_side():
+    h = [1, 2, 3, 4, 9, 4, 3, 2, 1, 1, 1]
+    l = [x - 0.5 for x in h]
+    assert [p.k for p in swings(bars(h, l), "main") if p.kind == "H"] == [4]
+    h2 = [1, 2, 3, 4, 9, 4, 3, 9.5, 1, 1, 1]            # a higher bar inside the right four: no main high at 4
+    assert 4 not in [p.k for p in swings(bars(h2, [x - 0.5 for x in h2]), "main") if p.kind == "H"]
+
+
+def test_swings_never_look_ahead_and_never_move():
+    rng = np.random.default_rng(5)
+    c = 1.2 + np.cumsum(rng.normal(0, 0.002, 900))
+    df = bars(c + 0.001, c - 0.001, c=c, freq="4h")
+    for which in ("internal", "main"):
+        full = swings(df, which, 0.00001)
+        lv = ms.level(CFG, which)
+        assert len(full) > 10 and all(p.confirm >= p.k + lv.right_bars for p in full)
+        for n in (300, 600):
+            assert swings(df.iloc[:n], which, 0.00001) == [p for p in full if p.confirm < n]
+        seq = sc.alternating_upto(full, len(df) - 1)
+        assert all(a.kind != b.kind for a, b in zip(seq, seq[1:]))
+    assert len(sc.alternating_upto(swings(df, "main", 0.00001), len(df) - 1)) < \
+        len(sc.alternating_upto(swings(df, "internal", 0.00001), len(df) - 1))
+
+
+def test_classes_and_equal_tolerance():
+    P = sc.Pivot
+    seq = [P(0, "L", 1.00, 2), P(2, "H", 2.00, 4), P(4, "L", 1.02, 6), P(6, "H", 2.04, 8), P(8, "L", 1.50, 10)]
+    assert ms.labels(seq, 0.05) == ["LL", "HH", "EL", "EH", "HL"]
+    assert ms.labels(seq, 0.0) == ["LL", "HH", "HL", "HH", "HL"]
+    assert ms.state(seq[:3], 0.05) == "Not Set"
 
 
 def test_alternation_keeps_more_extreme_and_earlier_on_tie():
@@ -73,10 +165,14 @@ def test_alternation_keeps_more_extreme_and_earlier_on_tie():
 def test_structure():
     P = sc.Pivot
     up = [P(0, "L", 1, 2), P(2, "H", 3, 4), P(4, "L", 2, 6), P(6, "H", 4, 8)]
-    assert sc.structure(up) == sc.LONG
+    assert sc.structure(up) == sc.LONG and ms.state(up, 0.0) == "Uptrend"
     dn = [P(0, "H", 4, 2), P(2, "L", 2, 4), P(4, "H", 3, 6), P(6, "L", 1, 8)]
-    assert sc.structure(dn) == sc.SHORT
+    assert sc.structure(dn) == sc.SHORT and ms.state(dn, 0.0) == "Downtrend"
     assert sc.structure(up[:3]) is None
+    # higher high but an equal low (within 5 ticks) is a range, not an uptrend
+    eq = [P(0, "L", 1.00, 2), P(2, "H", 3, 4), P(4, "L", 1.03, 6), P(6, "H", 4, 8)]
+    assert sc.structure(eq, 0.05) is None and sc.structure(eq, 0.0) == sc.LONG
+    assert ms.state(eq, 0.05) == "Range"
 
 
 # --------------------------------------------------------------- daily bias
@@ -95,16 +191,16 @@ def _zigzag_up():
 def test_daily_bias_long_and_wick_does_not_invalidate():
     h, l = _zigzag_up()
     df = bars(h, l, freq="1D")
-    b = sc.daily_bias(df, sc.find_pivots(df, 2))
+    b = sc.daily_bias(df, swings(df, "main"))
     assert b.bias == sc.LONG
     inv = b.invalidation
     # wick below invalidation but close above -> still long
     h2, l2 = h + [20], l + [inv - 5]
     df2 = bars(h2, l2, c=list((np.array(h) + np.array(l)) / 2) + [inv + 1], freq="1D")
-    assert sc.daily_bias(df2, sc.find_pivots(df2, 2)).bias == sc.LONG
+    assert sc.daily_bias(df2, swings(df2, "main")).bias == sc.LONG
     # close below invalidation -> not long
     df3 = bars(h + [inv], l + [inv - 6], c=list((np.array(h) + np.array(l)) / 2) + [inv - 1], freq="1D")
-    b3 = sc.daily_bias(df3, sc.find_pivots(df3, 2))
+    b3 = sc.daily_bias(df3, swings(df3, "main"))
     assert b3.bias != sc.LONG and b3.invalidated_on_last_bar
 
 
@@ -122,18 +218,31 @@ def test_zone_and_nearest_level():
 
 def test_psych_zone_fixed_10_pips_fx_and_atr_where_unset():
     eu, uj, xau = UNIVERSE["EURUSD"], UNIVERSE["USDJPY"], UNIVERSE["XAUUSD"]
-    assert sc.psych_zone_half_width(eu, 0.0004) == (pytest.approx(0.0010), "fixed")
-    assert sc.psych_zone_half_width(uj, 0.04) == (pytest.approx(0.10), "fixed")
-    assert sc.psych_zone_half_width(xau, 1.7) == (pytest.approx(10.0), "fixed")  # gold +/- $10
+    assert sc.psych_zone_half_width(eu, 0.0004) == (pytest.approx(0.0015), "fixed")
+    assert sc.psych_zone_half_width(uj, 0.04) == (pytest.approx(0.15), "fixed")
+    assert sc.psych_zone_half_width(xau, 1.7) == (pytest.approx(10.0), "fixed")  # gold majors +/- $10 (cfg-0.12.0)
     assert sc.psych_zone_half_width(UNIVERSE["GC"], 1.7) == (pytest.approx(10.0), "fixed")
-    assert sc.psych_zone_half_width(UNIVERSE["ES"], 3.0) == (pytest.approx(10.0), "fixed")   # S&P +/- 10 points
+    assert sc.psych_zone_half_width(UNIVERSE["ES"], 3.0) == (pytest.approx(20.0), "fixed")   # S&P unchanged
     assert sc.psych_zone_half_width(UNIVERSE["WTI"], 0.3) == (pytest.approx(1.0), "fixed")  # oil: gold ratio
     assert all(i.psych_zone_hw is not None for i in UNIVERSE.values())                       # no ATR fallback left
-    # gold 3,300 major: 3,292 is inside the $3,290-$3,310 zone, 3,288 is outside
-    assert sc.in_psych_zone(xau, 3292.0, 10.0)[1:] == (pytest.approx(3300.0), "major")
-    assert sc.in_psych_zone(xau, 3292.0, 10.0)[0] and not sc.in_psych_zone(xau, 3288.0, 10.0)[0]
-    # 1.1741 is 9 pips under the 1.1750 mid level: inside; 1.1739 is 11 pips under: outside
-    assert sc.in_psych_zone(eu, 1.1741, 0.0010)[0] and not sc.in_psych_zone(eu, 1.1739, 0.0010)[0]
+    # gold 3,300 major: 3,291 is inside the $3,290-$3,310 zone, 3,289 is outside (was inside at +/- $20)
+    assert sc.in_psych_zone(xau, 3291.0, 10.0)[1:] == (pytest.approx(3300.0), "major")
+    assert sc.in_psych_zone(xau, 3291.0, 10.0)[0] and not sc.in_psych_zone(xau, 3289.0, 10.0)[0]
+    # cfg-0.11.0: gold mids (every $50) are +/- $8; S&P mids unchanged
+    assert sc.in_psych_zone(xau, 4142.0, 10.0)[1:] == (pytest.approx(4150.0), "mid")
+    assert sc.in_psych_zone(xau, 4142.0, 10.0)[0] and sc.in_psych_zone(xau, 4158.0, 10.0)[0]
+    assert not sc.in_psych_zone(xau, 4141.0, 10.0)[0] and not sc.in_psych_zone(xau, 4136.5, 10.0)[0]
+    assert not sc.in_psych_zone(xau, 4119.7, 10.0)[0]                                        # 4,100 major: $19.70 away
+    assert sc.in_psych_zone(xau, 4109.9, 10.0)[0]
+    assert sc.in_psych_zone(UNIVERSE["GC"], 4141.0, 10.0)[0] is False                        # GC shares the gold grid
+    assert sc.in_psych_zone(UNIVERSE["ES"], 4141.0, 20.0)[0]                                 # S&P mid still +/- 20
+    assert sc.level_half_width(xau, "mid", 10.0) == pytest.approx(8.0)
+    assert sc.level_half_width(xau, "major", 10.0) == pytest.approx(10.0)
+    # cfg-0.12.0: gold chart patterns still sized on $20; other grids use their zone width
+    assert xau.pattern_hw == pytest.approx(20.0) and UNIVERSE["EURUSD"].pattern_hw is None
+    assert sc.level_half_width(UNIVERSE["EURUSD"], "mid", 0.0015) == pytest.approx(0.0015)    # no mid width set
+    # 1.1736 is 14 pips under the 1.1750 mid level: inside; 1.1734 is 16 pips under: outside
+    assert sc.in_psych_zone(eu, 1.1736, 0.0015)[0] and not sc.in_psych_zone(eu, 1.1734, 0.0015)[0]
 
 
 def test_zone_wick_tests_long_and_short():
@@ -166,7 +275,7 @@ def test_select_impulse_long():
     c = [(a + b) / 2 for a, b in zip(h, l)]
     pre_h = [10.5 + 0.01 * (i % 3) for i in range(30)]
     df = bars(pre_h + h, [x - 0.4 for x in pre_h] + l, c=[x - 0.2 for x in pre_h] + c)
-    piv = sc.find_pivots(df, 2)
+    piv = swings(df, "internal")
     a = sc.atr(df, 14)
     a[:] = 0.5
     imp, why = sc.select_impulse(df, piv, a, sc.LONG, CFG["features"])
@@ -353,19 +462,20 @@ def gr(checks: str, golden=False, stacked=False):
         ("1234", True, False, "major", "qualified", "B"),    # golden Fib but not inside the zone: B
         ("125", False, False, "major", "qualified", "B"),    # C1 + C2 + C5
         ("135", True, False, "major", "qualified", "B"),     # C1 + C3 at 50/61.8 + C5
-        ("135", False, False, "major", "developing", ""),    # 38.2% only: not enough for B without C2
-        ("12", False, False, "major", "developing", ""),     # no C4/C5/C6
-        ("2345", True, True, "major", "developing", ""),     # no C1: never graded
+        ("135", False, False, "major", "qualified", "B"),    # cfg-0.19.0: any 3, 38.2% included
+        ("156", False, False, "major", "qualified", "B"),    # cfg-0.19.0: trend state only still qualifies (caution)
+        ("12", False, False, "major", "developing", ""),     # 2 checks: watch
+        ("2345", True, True, "major", "qualified", "B"),     # cfg-0.19.0: no C1 qualifies with a caution, never A
         ("1", False, False, "major", "not shown", ""),
-        ("1235", True, True, "minor", "developing", ""),     # minor pair: A needs a closed C4
+        ("1235", True, True, "minor", "qualified", "A"),     # minor rule is now a caution
         ("12345", True, True, "minor", "qualified", "A"),
-        ("125", False, False, "minor", "developing", ""),    # minor B does not count
+        ("125", False, False, "minor", "qualified", "B"),
         ("123", False, False, "gold", "qualified", "B"),     # gold B = C1 + C2 + C3
-        ("125", False, False, "gold", "developing", ""),     # gold needs C3
+        ("125", False, False, "gold", "qualified", "B"),     # gold without C3: caution
         ("1235", True, True, "gold", "qualified", "B"),      # gold A needs C4
         ("1234", True, True, "gold", "qualified", "A"),
         ("1235", True, True, "a_only", "qualified", "A"),    # S&P and oil: A setups count
-        ("1256", False, False, "a_only", "developing", ""),  # a B setup is only developing
+        ("1256", False, False, "a_only", "qualified", "B"),  # B now qualifies with a caution
     ],
 )
 def test_grade_setup(checks, golden, stacked, kind, section, grade):
@@ -384,6 +494,9 @@ def test_grade_notes_spell_out_execution():
     assert sc.setup_kind(UNIVERSE["GC"]) == "gold" and sc.setup_kind(UNIVERSE["ES"]) == "a_only"
     assert sc.setup_kind(UNIVERSE["WTI"]) == "a_only" and sc.setup_kind(UNIVERSE["USDCAD"]) == "major"
     assert "A setups only" in sc.grade_setup(gr("1256"), "a_only")[2]
+    assert "no location" in sc.grade_setup(gr("156"), "major")[2]
+    assert "static rule 1" in sc.grade_setup(gr("2345", True, True), "major")[2]
+    assert "minor pair" in sc.grade_setup(gr("125"), "minor")[2]
 
 
 def test_fib_plan_stop_and_targets():
@@ -458,7 +571,7 @@ def _path(points, shift=0.0, last_close=None):
 
 def _cp(df, direction):
     eu = UNIVERSE["EURUSD"]
-    return sc.chart_pattern(df, sc.find_pivots(df, 2), direction, eu, eu.psych_zone_hw, CP, sc.TF_4H)
+    return sc.chart_pattern(df, swings(df, "internal", eu.tick), direction, eu, eu.psych_zone_hw, CP, sc.TF_4H)
 
 
 # bottoms at 1.1000 (key level) and 1.1004, neckline high 1.1065, last 4H bar closes 1.1075
@@ -543,12 +656,11 @@ def test_demo_end_to_end(tmp_path):
     # gold rules apply to both directions (the zone lookup once overwrote the instrument kind)
     gold = [r for r in rows if r["symbol"] in ("XAUUSD", "GC")]
     assert gold and all(r["weekly"] for r in gold)
-    # gold C1 = the Daily trend alone (cfg-0.13.1); the Weekly only adds a ranking point
-    assert all(r["c1"] == (r["daily_bias"] == r["direction"]) for r in gold)
-    assert all(r["weekly_points"] == int(r["weekly"] == r["direction"]) for r in gold)
-    assert not any(r["grade"] == "B" for r in rows if r["symbol"] in ("SPX500", "ES", "WTI", "CL"))
+    # gold C1 = Weekly + Daily; the 4H is ignored
+    assert all(r["c1"] == (r["daily_bias"] == r["direction"] == r["weekly"]) for r in gold)
+    assert all("A setups only" in r["grade_note"] for r in rows if r["grade"] == "B" and r["symbol"] in ("SPX500", "ES", "WTI", "CL"))   # cfg-0.19.0: caution, not block
     assert all(r["grade"] in ("A", "B") for r in rows if r["section"] == "qualified")
-    assert all(r["grade"] == "A" and r["c4"] for r in rows if r["group"] == "FX cross" and r["section"] == "qualified")
+    assert all((r["grade"] == "A" and r["c4"]) or "minor pair" in r["grade_note"] for r in rows if r["group"] == "FX cross" and r["section"] == "qualified")   # cfg-0.19.0: caution
 
 
 # --------------------------------------------------------------- MT5 and journal (cfg-0.5.0)
@@ -650,7 +762,7 @@ def test_setup_label_and_confluence_text():
     row = {"c1": True, "c2": False, "c3": False, "c4": True, "c5": "True", "c6": "False"}
     assert sc.setup_label(row) == "C1+C4+C5"
     assert sc.confluences_text(row) == "C1 Trend alignment; C4 Reversal at the zone; C5 2H EMA momentum"
-    assert sc.confluences_text(row, met=False) == "C2 Key level zone; C3 Fibonacci retracement; C6 4H health"
+    assert sc.confluences_text(row, met=False) == "C2 Key level zone; C3 Fibonacci zone; C6 Market structure"
     assert sc.setup_label({}) == "none"
 
 
@@ -749,79 +861,196 @@ def test_prune_only_old_intraday_html_and_csv(tmp_path):
     assert left == ["scan_20260901T1205Z_preNY.html", "scan_20260901T1405Z_intraday.json", "scan_20261006T1405Z_intraday.html"]
 
 
-def test_gold_and_spx_pattern_tolerance_keeps_old_basis():
-    # cfg-0.11.0: zones narrowed to 10, chart-pattern tolerances still scale from 20
-    for sym in ("XAUUSD", "GC", "ES"):
-        inst = UNIVERSE[sym]
-        assert inst.psych_zone_hw == pytest.approx(10.0)
-        assert inst.pattern_zone_hw == pytest.approx(20.0)
-    assert UNIVERSE["WTI"].pattern_zone_hw is None      # oil: patterns use the zone width
+# --------------------------------------------------------------- Weekly/Daily structure (cfg-0.10.0)
+@pytest.mark.parametrize(
+    "weekly,daily,direction,c1,phrase",
+    [
+        ("long", "long", "long", True, "look for buys, high confidence"),
+        ("short", "short", "short", True, "look for sells"),
+        ("long", "short", "long", False, "wait for a Daily higher low and reversal, then buy"),
+        ("long", "short", "short", False, "Against the Weekly"),          # no shorting a bullish Weekly
+        ("short", "long", "long", False, "small bounce possible but risky"),
+        ("short", "long", "short", False, "wait for a Daily lower high and reversal, then sell"),
+        (None, "long", "long", False, "Weekly consolidating"),
+        ("long", None, "long", False, "wait for the Daily to confirm"),
+    ],
+)
+def test_weekly_daily_read(weekly, daily, direction, c1, phrase):
+    ok, note = sc.weekly_daily_read(weekly, daily, direction)
+    assert ok is c1 and phrase in note
 
 
-def test_fx_pattern_tolerance_and_near_zone_config():
-    # cfg-0.12.0: FX zone 10 pips, patterns keep the 15 pip basis, near zone 10 pips; off for non-FX
-    eu, uj = UNIVERSE["EURUSD"], UNIVERSE["USDJPY"]
-    assert eu.psych_zone_hw == pytest.approx(0.0010) and eu.pattern_zone_hw == pytest.approx(0.0015)
-    assert uj.psych_zone_hw == pytest.approx(0.10) and uj.pattern_zone_hw == pytest.approx(0.15)
-    assert eu.near_zone_w == pytest.approx(0.0010) and uj.near_zone_w == pytest.approx(0.10)
-    assert UNIVERSE["XAUUSD"].near_zone_w is None and UNIVERSE["ES"].near_zone_w is None
+@pytest.mark.parametrize(
+    "daily,bias,h4,direction,status",
+    [
+        ("intact", "long", "intact", "long", "ok"),
+        ("intact", "long", "broken", "long", "hold"),     # 4H broke, Daily intact: stay in
+        ("broken", "long", "intact", "long", "exit"),     # Daily closed through the higher low: get out
+        ("intact", "short", "intact", "long", "exit"),    # Daily bias turned against the trade
+        ("none", "neutral", "intact", "long", "watch"),
+    ],
+)
+def test_exit_check(daily, bias, h4, direction, status):
+    assert sc.exit_check(daily, bias, h4, direction)[0] == status
 
 
-def _near(checks, golden=False, stacked=False):
-    r = gr(checks, golden, stacked)
-    r.c2_near, r.c2_near_note = True, "Near key level: 4.0 pips outside the 1.3 major zone"
-    return r
+def test_structure_check_reports_a_close_through_as_broken():
+    idx4 = pd.date_range("2026-09-01", periods=9, freq="4h", tz="UTC")
+    df4 = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0}, index=idx4)
+    lower = [sc.Pivot(1, "L", 1.10, 3), sc.Pivot(3, "H", 1.13, 5), sc.Pivot(5, "L", 1.09, 7)]
+    idx2 = pd.date_range(idx4[5], periods=4, freq="2h", tz="UTC")
+    held = pd.DataFrame({"close": [1.10, 1.11, 1.12, 1.11]}, index=idx2)
+    assert sc.structure_check(df4, lower, held, "long")[0] == "none"        # lower low, nothing to hold
+    through = held.assign(close=[1.10, 1.08, 1.12, 1.11])
+    assert sc.structure_check(df4, lower, through, "long")[0] == "broken"
 
 
-def test_near_zone_lists_developing_never_graded():
-    # C1 + C5 near the zone: would be B with C2, so developing with that hint
-    s, g, note = sc.grade_setup(_near("15"), "major")
-    assert (s, g) == ("developing", "") and "Near key level" in note and "becomes B" in note
-    # one other check is enough to list it
-    s, g, note = sc.grade_setup(_near("5"), "major")
-    assert (s, g) == ("developing", "") and "Near key level" in note and "becomes" not in note
-    # nothing else: not shown
-    assert sc.grade_setup(_near(""), "major")[0] == "not shown"
-    # already qualified without C2 (C1 + golden C3 + C5): stays qualified
-    assert sc.grade_setup(_near("135", golden=True), "major")[:2] == ("qualified", "B")
-    # minor pair near the zone is developing too
-    assert sc.grade_setup(_near("1"), "minor")[0] == "developing"
+def test_exit_alert_once_per_violation(monkeypatch):
+    sent = []
+    monkeypatch.setattr(sc, "windows_toast", lambda title, body, link=None: sent.append(title) or True)
+    rows = []
+    for d in ("long", "short"):
+        r = sc.Row("XAUUSD", "CFD", d)
+        r.daily_struct, r.h4_struct, r.daily_bias = ("broken" if d == "long" else "none"), "intact", "neutral"
+        rows.append(r)
+    pos = [{"ticket": 7, "symbol": "XAUUSD", "direction": "long"}, {"ticket": 8, "symbol": "EURUSD", "direction": "long"}]
+    sc.annotate_structure(pos, rows, UNIVERSE)
+    assert pos[0]["structure"] == "exit" and "structure" not in pos[1]          # FX positions are not checked
+    sc.alert_exits(CFG, pos, {}, Path("x.html"))
+    sc.alert_exits(CFG, pos, {7: "exit"}, Path("x.html"))                       # already flagged last run
+    assert sent == ["Scanner: EXIT 1 position"]
 
 
-# --------------------------------------------------------------- market structure (cfg-0.13.0)
-def test_find_swings_needs_reaction_of_1_5_atr():
-    # swing high 5.0 at bar 3; ATR fixed at 1.0, so price must trade down to 3.5 before it counts
-    h = [2, 3, 4, 5, 4.6, 4.5, 4.4, 4.3, 3.4, 3.3]
-    l = [x - 0.2 for x in h]
-    df = bars(h, l, freq="1D")
-    a = np.full(len(h), 1.0)
-    hs = [p for p in sc.find_swings(df, 3, 1.5, a) if p.kind == "H"]
-    assert len(hs) == 1 and hs[0].k == 3 and hs[0].confirm == 8      # first bar with low <= 3.5
-    # a wiggle that never reacts 1.5 ATR is not a swing
-    df2 = bars(h[:8], l[:8], freq="1D")
-    assert not [p for p in sc.find_swings(df2, 3, 1.5, a[:8]) if p.kind == "H"]
+def test_demo_weekly_instruments_use_weekly_daily_and_daily_c6(tmp_path):
+    paths = sc.run_scan(CFG, Path(__file__).resolve().parents[1], "preny", pd.Timestamp("2026-10-02T12:05Z"),
+                        "tradingview", demo=True, out_dir=tmp_path)
+    rows = json.loads(paths["json"].read_text(encoding="utf-8"))["rows"]
+    wk = [r for r in rows if r["symbol"] in ("XAUUSD", "GC", "SPX500", "ES", "WTI", "CL")]
+    assert len(wk) == 12 and all(r["weekly"] and r["htf_note"] for r in wk)
+    assert all(r["c6"] == (r["daily_struct"] == "intact") for r in wk)
+    fx = [r for r in rows if r["group"].startswith("FX")]
+    assert all(not r["weekly"] and r["c6"] == (r["h4_struct"] == "intact") for r in fx)
 
 
-def test_structure_health_c6_passes_pullback_fails_4h_close_beyond_daily_hl():
-    idx = pd.date_range("2026-09-01", periods=3, freq="4h", tz="UTC")
-    bias = sc.BiasState(sc.LONG, 1.1000, False, None)
-    pull = pd.DataFrame({"open": 1.11, "high": 1.11, "low": 1.10, "close": [1.115, 1.108, 1.104]}, index=idx)
-    ok, why = sc.structure_health(pull, bias, sc.LONG)
-    assert ok and "healthy" in why                     # lower closes on the 4H, still above the Daily HL
-    broke = pull.assign(close=[1.108, 1.104, 1.0990])
-    ok, why = sc.structure_health(broke, bias, sc.LONG)
-    assert not ok and "challenged" in why
-    assert not sc.structure_health(pull, bias, sc.SHORT)[0]   # Daily not trending short
+@pytest.mark.parametrize("remote_newer", [False, True])
+def test_distributed_cot_keeps_history_and_future_api_weeks(tmp_path, monkeypatch, remote_newer):
+    path = tmp_path / "data/cot/cot_distributed.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text("market,report_family,report_date,publication_ts,long,short,open_interest\n"
+                    "EUR,TFF,2026-09-29,2026-10-02T19:30:00Z,20,5,100\n"
+                    "EUR,TFF,2026-10-06,2026-10-09T19:30:00Z,30,5,100\n")
+    dates = ["2026-10-06"] + (["2026-10-13"] if remote_newer else [])
+    frame = pd.DataFrame({"report_date": pd.to_datetime(dates),
+                          "publication_ts": pd.to_datetime(["2026-10-09T19:30Z"] + (["2026-10-16T19:30Z"] if remote_newer else [])),
+                          "net": [999] + ([40] if remote_newer else []),
+                          "open_interest": [100] * len(dates)})
+    monkeypatch.setattr(sc.CotSource, "_load_api", lambda self: {"EUR": sc.CotSeries("EUR", "TFF", frame, "Euro FX")})
+    result = sc.CotSource(CFG, tmp_path).load()["EUR"]
+    assert len(result.frame) == (3 if remote_newer else 2)
+    assert result.frame.loc[result.frame.report_date == pd.Timestamp("2026-10-06"), "net"].iloc[0] == 25
+    assert result.frame.net.iloc[-1] == (40 if remote_newer else 25)
+    assert result.market_name == "Euro FX"
 
 
-def test_daily_poi_clusters_swings_and_key_levels_within_radius():
-    eu = UNIVERSE["EURUSD"]
+def test_distributed_cot_works_when_api_returns_no_markets(tmp_path, monkeypatch):
+    path = tmp_path / "data/cot/cot_distributed.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text("market,report_family,report_date,publication_ts,long,short,open_interest\n"
+                    "EUR,TFF,2026-10-06,2026-10-09T19:30:00Z,30,5,100\n")
+    monkeypatch.setattr(sc.CotSource, "_load_api", lambda self: {})
+    series = sc.CotSource(CFG, tmp_path).load()["EUR"]
+    assert series.frame.net.iloc[-1] == 25
+    asof = pd.Timestamp("2026-10-21T00:00Z")
+    assert sc.cot_for_instrument(UNIVERSE["EURUSD"], {"EUR": series}, asof, CFG["cot"]).status in ("unavailable", "stale")
+
+
+# --------------------------------------------------------------- cfg-0.19.0 Swaggy alignment
+def _impulse_case():
+    h = [10.5, 10.6, 10.7, 11.0, 10.7, 10.5, 10.2, 10.0, 10.3, 10.6, 11.0, 11.5, 12.0, 12.5, 13.0, 12.7, 12.6]
+    l = [x - 0.4 for x in h]
+    l[7] = 9.4
+    c = [(a + b) / 2 for a, b in zip(h, l)]
+    pre_h = [10.5 + 0.01 * (i % 3) for i in range(30)]
+    df = bars(pre_h + h, [x - 0.4 for x in pre_h] + l, c=[x - 0.2 for x in pre_h] + c)
+    a = sc.atr(df, 14)
+    a[:] = 0.5
+    return df, swings(df, "internal"), a
+
+
+def _daily_after(df4, close, low=None):
+    t = df4.index[-1].normalize()
+    return pd.DataFrame({"open": [12.6], "high": [12.8], "low": [close if low is None else low], "close": [close]},
+                        index=pd.DatetimeIndex([t], tz="UTC"))
+
+
+def test_impulse_dies_on_daily_close_beyond_786_not_on_a_wick():
+    df, piv, a = _impulse_case()                    # A 9.4, B 13.0: 78.6% = 10.1704
+    f = CFG["features"]
+    assert f["impulse"]["invalidate_daily_close_fib"] == 0.786 and not f["impulse"]["void_beyond_origin"]
+    assert sc.select_impulse(df, piv, a, sc.LONG, f, _daily_after(df, 10.50, low=9.90))[0] is not None   # wick only
+    imp, why = sc.select_impulse(df, piv, a, sc.LONG, f, _daily_after(df, 10.10))
+    assert imp is None and "78.6" in why
+    assert sc.select_impulse(df, piv, a, sc.LONG, f)[0] is not None          # no Daily bars: rule not applied
+
+
+def test_c4_counts_at_the_fib_band_as_well_as_the_zone():
+    df, atr2 = _candles(DOWN, [HAMMER], shift=0.0100)                       # hammer 100 pips above the key zone
+    assert _c4(df, atr2, sc.LONG) == ""
+    band = (1.1070, 1.1100)                                                  # Fib retracement band around the hammer low
+    assert sc.candle_signal(df, atr2, UNIVERSE["EURUSD"], sc.LONG, CFG["features"]["candle"], ZL, ZH, band) == "hammer"
+
+
+@pytest.mark.parametrize(
+    "counter,kept,status",
+    [(True, None, "tighten"), (False, 2, "exit"), (True, 3, "tighten"), (False, 3, "ok")],
+)
+def test_exit_check_lower_high_and_confluence_count(counter, kept, status):
+    assert sc.exit_check("intact", "long", "intact", "long", counter, kept)[0] == status
+
+
+def test_counter_swing_long_and_short():
     P = sc.Pivot
-    sw = [P(0, "L", 1.2440, 1), P(5, "H", 1.2700, 6), P(10, "L", 1.2530, 11), P(15, "H", 1.2800, 16)]
-    # anchor 1.2530 (last HL) +/- 10 pips, radius 40 pips: the 1.2500 major box joins; 1.2440 / 1.2700 / 1.2800 do not
-    lo, hi, n = sc.daily_poi(eu, sw, 20, 1.2530, 0.0010, 0.0040)
-    assert lo == pytest.approx(1.2490) and hi == pytest.approx(1.2540) and n == 2
-    # a wider radius also takes in the earlier swing low 1.2440
-    lo, hi, n = sc.daily_poi(eu, sw, 20, 1.2530, 0.0010, 0.0100)
-    assert lo == pytest.approx(1.2440) and n == 3
-    assert sc.daily_poi(eu, sw, 20, None, 0.0010, 0.0040) == (None, None, 0)
+    seq = [P(1, "H", 1.20, 3), P(3, "L", 1.15, 5), P(5, "H", 1.18, 7)]
+    assert sc.counter_swing(seq, sc.LONG) and not sc.counter_swing(seq, sc.SHORT)
+    seq2 = [P(1, "L", 1.10, 3), P(3, "H", 1.15, 5), P(5, "L", 1.12, 7)]
+    assert sc.counter_swing(seq2, sc.SHORT) and not sc.counter_swing(seq2, sc.LONG)
+
+
+def test_confluences_standing_counts_losses_on_daily_close():
+    entry = {"c1": True, "c2": True, "c3": True, "c5": True, "zone_low": 1.0985, "zone_high": 1.1015,
+             "plan": {"stop_786": 1.0960}}
+    now = sc.Row("EURUSD", "FX major", "long")
+    now.daily_bias, now.h4_struct, now.c5, now.daily_close = "long", "intact", True, 1.1050
+    assert sc.confluences_standing(entry, now, False)[0] == 4
+    now.daily_close, now.c5 = 1.0970, False                                   # closed below the zone, above 78.6
+    kept, lost, watch = sc.confluences_standing(entry, now, False)
+    assert kept == 3 and lost == ["C2"] and watch
+    now.daily_close = 1.0950                                                  # and below the 78.6
+    assert sc.confluences_standing(entry, now, False)[:2] == (2, ["C2", "C3"])
+
+
+def test_fx_positions_are_now_checked_and_use_the_entry_scan(tmp_path):
+    scan = {"meta": {"asof_utc": "2026-11-10 00:05", "demo": False},
+            "rows": [{"symbol": "EURUSD", "direction": "long", "c1": True, "c2": True, "c3": True,
+                      "zone_low": 1.0985, "zone_high": 1.1015, "plan": {"stop_786": 1.0960}}]}
+    (tmp_path / "scan_20261110_0005.json").write_text(json.dumps(scan), encoding="utf-8")
+    r = sc.Row("EURUSD", "FX major", "long")
+    r.daily_struct, r.h4_struct, r.daily_bias, r.daily_close = "intact", "intact", "long", 1.0970
+    pos = [{"ticket": 9, "symbol": "EURUSD", "direction": "long", "open_utc": "2026-11-10 08:00",
+            "open_price": 1.1000, "price": 1.0975}]
+    sc.annotate_structure(pos, [r], UNIVERSE, tmp_path)
+    assert pos[0]["structure"] == "exit" and pos[0]["confluences_standing"] == 2
+    r.daily_close, r.daily_counter_swing, r.protect_level = 1.1030, True, 1.0990
+    pos[0]["price"] = 1.1060
+    sc.annotate_structure(pos, [r], UNIVERSE, tmp_path)
+    assert pos[0]["structure"] == "tighten" and "suggested stop 1.1" in pos[0]["structure_note"]
+
+
+def test_daily_close_before_entry_does_not_count_against_the_trade():
+    entry = {"c1": True, "c2": True, "c3": True, "zone_low": 1.0985, "zone_high": 1.1015, "plan": {"stop_786": 1.0960}}
+    now = sc.Row("EURUSD", "FX major", "long")
+    now.daily_bias, now.h4_struct, now.daily_close = "long", "intact", 1.0950
+    now.daily_close_utc = "2026-11-10 00:00:00+00:00"
+    opened = pd.Timestamp("2026-11-10 08:00", tz="UTC")
+    assert sc.confluences_standing(entry, now, False, opened)[0] == 3      # that close was before the entry
+    assert sc.confluences_standing(entry, now, False, opened - pd.Timedelta(days=1))[0] == 1

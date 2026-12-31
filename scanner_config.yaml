@@ -3,7 +3,7 @@
 # Governance (v1.0 Section 12): any change to a threshold, weight, spacing or cap requires a new
 # config_version and a one line reason in CHANGELOG below. Every scan logs the config_version it used.
 
-config_version: "cfg-0.13.1"
+config_version: "cfg-0.23.0"
 addendum_version: "v0.1"
 display_timezone: "America/Chicago"
 
@@ -21,11 +21,39 @@ changelog:
   - {version: "cfg-0.7.0", date: "2026-10-07", change: "Developing = any 2+ of C1-C6 that do not qualify (was C1 + C2 + 2 checks); trade gate --include-developing offers all of them. C1-C6 named and defined in one place; dashboard lists every developing setup with checks met and missing; journal spells out each trade's confluences and adds results by section, setup and confluence", reason: "Owner: report must show developing setups with 2 confluences; spell out C1-C6 in the journal to see which setups work"}
   - {version: "cfg-0.8.0", date: "2026-10-07", change: "Position Trading Confluence System: A setup = C1 + C2 + C3 at 50/61.8 stacked in the C2 zone + one of C4/C5/C6 (C4 no longer required); B setup = C1 + (C2 or C3 at 50/61.8) + one of C4/C5/C6; C6 becomes 4H market structure holding (trend line is information only); FX crosses need an A setup with C4; S&P and oil trade A setups only; gold C1 = Weekly + Daily (no 4H), B = C1 + C2 + C3, A adds stacked Fib + C4, DXY shown as context; dashboard shows Fib stop 78.6/89 and TP1 -27 / TP2 -61.8", reason: "Owner document: Position Trading Confluence System and gold confluences; owner answers October 7 (7 USD majors, gold Weekly + Daily, S&P and oil A only, full C4 pattern list at key levels)"}
   - {version: "cfg-0.9.0", date: "2026-10-07", change: "Daemon runs every 2 hours at :05 UTC (intraday runs keep the Daily bias from the last evening run); Windows notification for new or upgraded A/B setups; calendar snapshot reused for 4 hours and used when a fetch fails; intraday HTML/CSV pruned after 14 days; chart patterns name their key level", reason: "Owner: update the scanner through the day so a setup that fully develops is caught; 2-hourly matches the 2H bar close"}
-  - {version: "cfg-0.10.0", date: "2026-10-08", change: "Gold zone half-width $20 -> $10 (XAUUSD and GC); S&P stays at 20 points", reason: "Owner: gold box is +/-$10 ($1 = 10 pips on XAUUSD, so $20 was a 200 pip box each side)"}
-  - {version: "cfg-0.11.0", date: "2026-10-08", change: "S&P zone half-width 20 -> 10 points; new grids.*.pattern_zone_half_width keeps gold and S&P chart-pattern tolerances on the old 20 basis (Daily match $133 / head margin $67)", reason: "Owner: S&P +/-10 points; keep gold chart pattern detection unchanged until the data shows it needs to move"}
-  - {version: "cfg-0.12.0", date: "2026-10-08", change: "FX zone half-width 15 -> 10 pips (JPY 0.15 -> 0.10); near_zone_width 10 pips: a 2H close up to 10 pips outside the zone lists the setup as developing (never graded, C2 stays false); FX chart-pattern tolerances keep the 15 pip basis", reason: "Owner: FX boxes +/-10 pips to match the setup document; flag setups within 10 pips of the box as developing; pattern detection unchanged until the data says otherwise"}
-  - {version: "cfg-0.13.0", date: "2026-10-15", change: "Market structure: swings for trend, C1, C6, the Weekly read and the Daily POI need 3 bars each side + a 1.5 x ATR reaction (impulses, chart patterns and the trend line keep pivot_width 2); C1 = Daily trend only (4H no longer required; gold stays Weekly + Daily); C6 = 4H health (fails only on a 4H close beyond the last Daily higher low / lower high); Weekly agreeing adds 1 to the ranking total; Daily POI (last HL / LH +/- zone, clustered within 0.5 x Daily ATR) shown and flagged; stops unchanged (78.6/89 dashboard, 89.3 trade gate)", reason: "Owner market structure philosophy approved October 15: 4H pullback is the setup forming, swings must react meaningfully, Weekly is conviction, POI = last Daily HL / LH; owner: keep the stop at 89"}
-  - {version: "cfg-0.13.1", date: "2026-10-15", change: "Gold C1 = Daily trend only, like every other instrument (was Weekly + Daily); the Weekly adds a ranking point when it agrees", reason: "Owner: switch gold to Daily-only"}
+  - {version: "cfg-0.10.0", date: "2026-10-08", change: "Gold, S&P and oil (XAUUSD, GC, SPX500, ES, WTI, CL): C1 = Weekly bias + Daily confirmation, Weekly overrides (aligned = trade, Daily retracing = wait for the Daily reversal, against the Weekly = avoid, Weekly consolidating = no bias); C6 = Daily structure; open positions checked every run (Daily violated = get out with a notification, 4H broke with Daily intact = stay in); daemon stamps runs with the scheduled minute", reason: "Owner: how to read Weekly/Daily structure for gold and futures, and when structure is broken"}
+  - {version: "cfg-0.11.0", date: "2026-10-08", change: "Gold (XAUUSD and GC) mid levels (every $50) get a +/-$8 zone via grids.gold.mid_zone_half_width; majors (every $100) stay +/-$20. Zone coverage of all gold prices drops from 80% to 56%", reason: "Owner: a $50 mid is a weaker level and was triggering C2 too often; tighten it so the filter screens more"}
+  - {version: "cfg-0.12.0", date: "2026-10-08", change: "Gold (XAUUSD and GC) major levels (every $100) zone narrowed from +/-$20 to +/-$10; mids stay +/-$8. Zone coverage of all gold prices drops from 56% to 36%. New grids.gold.pattern_half_width: 20 keeps double top/bottom and head and shoulders sizes on the old $20 basis", reason: "Owner: quality setups only; filter out setups that are off the key levels"}
+  - {version: "cfg-0.13.0", date: "2026-10-08", change: "Dynamic Structure and Personality Layer v0.1 (dynamics.py), logged only: volatility scaled swings and structure score on 4H/Daily/Weekly, timeframe ladder, pullback location, break significance, maturity and coil flags, weekly personality traits (energy, noise, wickiness, swing rhythm, retracement profile, break follow through, dollar tie; shared per underlying), scaled parameters T1-T6, four zone widths logged in c2_rejections.csv, dollar basket + DXY + breadth + correlation break + context points. Daily pull 400 -> 1,300 bars (bars.n_bars_daily); the v1.0 scoring keeps its 400 bar window (bars.n_bars_daily_scoring); Weekly minimum 150 bars; new block dynamics", reason: "Owner build instructions, October 8, 2026: side by side rollout, nothing switched on; Daily bias is path dependent so the scoring window is unchanged (planning/decisions/2026-10-08-dynamics-layer-side-by-side.md)"}
+  - {version: "cfg-0.14.0", date: "2026-10-11", change: "Trade plan on every A, B and developing setup: entry range (FX 10 pips, JPY 0.10, gold $2, S&P 5 points = 20 ES ticks, oil $1) from the latest 2H close, stop beyond the Fib 78.6% or the last swing plus a buffer, TP1 = nearest of Fib -27%, last opposing swing, next key level; R:R graded on TP1 from the worst entry (A 3:1+, B 2:1+, C 1:1+, below 1:1 not a trade). Shown separately; does not change the confluence grade or rank", reason: "Owner request 2026-10-11: clear entry, SL and TP ranges with a minimum 1:1 R:R to check before execution"}
+  - {version: "cfg-0.14.1", date: "2026-10-11", change: "TP1 follows the trade type: trend pullback (C1 or Daily bias with the trade) takes the Fib -27% extension first, then the last opposing swing, then the next key level; key level reversal keeps the nearest level. Trade type shown on the dashboard and in the CSV", reason: "Owner 2026-10-11: TP1 should align with the purpose of the trade"}
+  - {version: "cfg-0.15.0", date: "2026-10-30", change: "Copper CFD XCUUSD (OANDA) added as asset copper: treated like oil (Weekly bias + Daily confirmation, A setups only, USD calendar); grid $0.50 / $0.25, zone +/-$0.10 (gold ratio); entry width $0.05, stop buffer $0.005; COT COMEX copper 085692 managed money; news weights favour growth and trade. All copper values [IMPL], untested", reason: "Owner 2026-10-30: add copper to the scanners"}
+  - {version: "cfg-0.16.0", date: "2026-10-30", change: "Futures HG (COMEX copper, asset copper, roll hg) and NQ (E-mini Nasdaq-100, new asset ndx) added; bars from TradingView continuous front month like GC/ES/CL. ndx follows S&P rules (Weekly bias + Daily confirmation, A setups only, USD calendar, SPX headlines); grid 500 / 250, zone +/-70, entry width 20 points, stop buffer 4 points (S&P values x 3.5, the NQ/ES price ratio); COT TFF NASDAQ MINI 209742. All NQ and HG values [IMPL], untested", reason: "Owner 2026-10-30: cover the framework futures list ES/NQ/HG/CL/GC; futures data via TradingView until a futures feed exists"}
+  - {version: "cfg-0.17.0", date: "2026-11-08", change: "Structure definition msema-1 (market_structure.py, from the MSEMA Recoil v1 structure block): swings are confirmed by a move away of max(ATR14 x mult, fixed ticks) and cancelled by a new extreme; candidate high strictly above the left bars and at or above the right bars; two levels, internal 2/2 bars ATR x 1.0 / 5 ticks and main 4/4 bars ATR x 1.5 / 10 ticks; HH/LH/EH and HL/LL/EL classes with a 5 tick equal tolerance; up = HH + HL, down = LH + LL, else range. Main swings drive Daily bias, C1 (4H, Daily, Weekly), C6, the exit check and trade plan swings; internal swings drive the C3 impulse, chart patterns and the trend line; dynamics S1 swings are main swings (theta reported only). Replaces features.pivot_width (strict 2 bar pivots)", reason: "Owner 2026-11-08: read main and internal structure the way the MSEMA script does, across the daily instrument scripts and dynamics. Previous code kept in Algo-Scripts-Broker-Test-1-v1-pre-msema-structure"}
+  - {version: "cfg-0.18.0", date: "2026-11-12", change: "features.impulse.max_age_4h_bars 6 -> null: no time limit on the pullback. The C3 impulse stays live until a 4H close passes its origin A (void_beyond_origin) or a newer qualifying impulse in the same direction replaces it", reason: "Owner 2026-11-12: Swaggy pullbacks can take days; the 24 hour window dropped them. Backtest of each Fib level as its own trade: research/backtests/scanner-fib-levels_bt-v1"}
+  - {version: "cfg-0.19.0", date: "2026-11-14", change: "Swaggy rule alignment: (1) a setup is invalid once a Daily candle CLOSES beyond the impulse's 78.6% (features.impulse.invalidate_daily_close_fib 0.786; void_beyond_origin off), same rule as KL-Fib v2.1.0; (2) C4 candles count at the key level zone OR inside the Fib retracement (38.2-78.6% +/- the ATR width); (3) R:R below 1:3 is a caution flag, never a block; (4) trade plan adds a split entry at 38.2/50/61.8 (shares 1:2:3, same stop and TP1, each leg needs the setup still valid); (5) open positions on every instrument, FX included: Daily lower low or entry confluences standing below 3 = exit, first Daily lower high (higher low for shorts) = tighten. FX key level zone stays +/-15 pips, no pullback time limit, shared with KL-Fib", reason: "Owner 2026-11-14: align the daily scanner and KL-Fib with Swaggy's static and fluid rules; answers to the alignment review"}
+  - {version: "cfg-0.20.0", date: "2026-11-16", change: "C3 is the Fib zone: a latest 2H close anywhere inside the 38.2-61.8% retracement of the 4H impulse (+/- the ATR width) passes (features.c3_zone), not only a close within the ATR width of a level line. c3_golden, stacked and the A grade label stay level-based. Qualification is unchanged: any 3 of C1-C6 (cfg-0.19.0)", reason: "Owner 2026-11-16: the Fib zone is one of the six; which 3 count is the owner's call. Backtests (scanner-fib-levels_bt-v1) show no Fib level or daily EMA filter has a mechanical edge, so the scanner screens and the owner decides"}
+  - {version: "cfg-0.21.0", date: "2026-12-06", change: "Scan confidence column (SCF-1, Work/dev/shared/trade_filter): calibrated P(TP1 / TP2 / TP3 before the stop) for qualified and developing rows with an impulse, shown next to the training base rate in the trade plan table and Row.trade_filter (JSON). TP3 = 3R. Flagged model not validated unless the out-of-sample expectancy check passed. Display only: C1-C6, grades, sections, ranking, plans, CSV and board unchanged; it never gates, sizes or filters a trade", reason: "Owner request 2026-12-06: a trade-quality filter (meta-labeling) as information next to each scan result; Vince owns the trade decision. Report: Work/research/reports/2026-12-06_scan-confidence-filter_report-provisional.md"}
+  - {version: "cfg-0.22.0", date: "2026-12-09", change: "New display-only section: Fibonacci Confluence Swing/Position Setup. Swing track fcs-1 (fib_swing/engine.py) on 1H/2H/4H legs: Daily bias, swing-to-swing main leg, pullback to the 50% or deeper, any 3 of fib / key level (psych box or old swing in the 50-61.8 band) / reversal candle / EMA 20-50 bounce / internal structure break, entry on the bar close, stop below the 61.8 + trade_plan stop buffer, TP1 = nearer of -27% and the next major level with a 50% partial and breakeven, TP2 -61.8%, exit on a lower high (higher low for shorts). Position track pos-1.1.0 (kl_fib/position.py) on 4H/Daily legs. Both invalidated only by structure (close beyond the leg's origin A), no limit on the fib levels. News within fib_confluence.news_hours and off-session signals are warnings; preferred pairs starred. C1-C6, grades, ranking and plans unchanged", reason: "Owner 2026-12-09: playbook 'Fibonacci Confluence Swing/Position Setup'; the 2H is for intraday and swing positions, the 4H/Daily for position trading; no limit on the fib levels, only invalidation from structure. Decision Work/dev/decisions/0010"}
+  - {version: "cfg-0.23.0", date: "2026-12-10", change: "Minimum stop distance: a structural stop closer than trade_plan.min_stop_atr (0.5) x ATR(14) of its timeframe (4H for FX, Daily for gold / S&P / oil) to the worst entry is skipped and the next stop candidate is used; if none is left the plan says not a trade. Scale-in legs with a stop that close get no R:R. The swing playbook (fcs-1.1.0) needs the 61.8 stop at least 0.5 x ATR(14) of the signal timeframe from the close before it signals", reason: "Owner 2026-12-10: fix the R:R. GC short showed R:R 59 on a $7 stop and AUDNZD swing showed R 250 with entry = stop. MT5 2017-2026 swing study: stops under 0.1 ATR had median planned R 62 and net -8.8R per trade; research/backtests/fcs-stop-atr_bt-v1"}
+
+# Scan confidence (cfg-0.21.0, SCF-1): display only. Never gates, blocks, sizes or filters a trade.
+# model: null = Work/dev/shared/trade_filter/models/scf1_model.json; path: null = Work/dev/shared
+# Fibonacci Confluence Swing/Position Setup (cfg-0.22.0, decision 0010): display only. Never grades, ranks or blocks.
+fib_confluence:
+  enabled: true
+  swing_timeframes: [2H, 1H, 4H]   # 2H default entry; 1H for prop evaluations (same confluences); 4H
+  position_track: true             # kl_fib/position.py on 4H / Daily legs
+  partial: 0.5                     # share closed at TP1 (playbook 50-75%)
+  news_hours: 24                   # high-impact event for the instrument within this many hours = warning
+  max_h1_bars: 6000                # H1 bars used (live pull is ~5,000)
+  min_stop_atr: 0.5                # [OWNER cfg-0.23.0] swing signal needs the stop >= 0.5 x ATR(14) of the signal timeframe
+
+trade_filter:
+  enabled: true
+  display_only: true
+  model: null
+  path: null
 
 # DXY context for gold (cfg-0.8.0): TradingView Daily bars, Daily bias only. Never grades or blocks.
 dxy:
@@ -56,7 +84,8 @@ paths:
 bars:
   source: tradingview         # tradingview | csv | demo
   # Currency pairs only: mt5 = Forex.com bars from the running MT5 terminal (falls back to TradingView per
-  # pair if MT5 fails; the dashboard says which). CFDs and futures always use TradingView.
+  # pair if MT5 fails; the dashboard says which). Available broker CFDs can use MT5 via
+  # fx_live.include_cfds; futures use TradingView.
   fx_source: mt5              # mt5 | tradingview
   csv_dir: data/bars          # used when source = csv  (files: <SYMBOL>_<TF>.csv, TF in 1H,2H,4H,D)
   # v1.0 Section 2 anchors bars at 00:00 UTC. TradingView's native 2H/4H bars follow each venue's
@@ -65,10 +94,56 @@ bars:
   intraday_mode: resample_1h  # resample_1h | native
   n_bars_1h: 5000             # tvDatafeed maximum per request
   n_bars_native: 1500
-  n_bars_daily: 400
+  n_bars_daily: 1300          # cfg-0.13.0 [Dyn 1.1]: about 5 years, read by the dynamics layer (Weekly built from it)
+  n_bars_daily_scoring: 400   # cfg-0.13.0: the v1.0 scoring (Daily bias, structure, C1-C6) keeps its 400 bar window
   min_completed_bars: 250     # v1.0 Section 2
   request_pause_sec: 1.0
   retries: 3
+
+# ---------------------------------------------------------------- dynamics layer (cfg-0.13.0), logged only
+# Dynamic Structure and Personality Layer v0.1 [Dyn 7.4]. Every value is a test default; nothing here decides.
+# Fields start with dyn_ in the JSON, CSV and dashboard. Keys left out fall back to DEFAULTS in dynamics.py.
+dynamics:
+  enabled: true
+  trait_refresh: weekly       # weekly = first run after the Saturday COT pull, reused all week | always
+  percentile_window: 756      # PR(x): trailing Daily values (about 3 years)
+  percentile_min_values: 100  # [IMPL] fewer values than this -> percentile rank unavailable
+  shrinkage_k: 20             # x_used = (n x_own + 20 x_group) / (n + 20)
+  min_observations: 30        # below this: shrink toward the group (FX majors | FX crosses | gold | S&P | oil), flag "thin"
+  weekly_min_bars: 150        # [Dyn 1.3] owner exception to the 250 bar rule; fewer -> "noisy mode unavailable"
+  daily_pull_bars: 1300       # symbols returning fewer Daily bars are flagged in the trait file
+  bands: {core: [0.25, 0.75], stretched: [0.10, 0.90]}
+  energy: {volatile_ratio: 1.5}                                        # P1: NATR / median NATR of the 7 majors
+  noise: {er_bars: 20, window: 250}                                     # P2: 1 - median efficiency ratio
+  wick: {window: 250}                                                   # P3
+  swing: {theta_base: 1.5, theta_min: 1.0, theta_max: 3.0, min_gap_bars: 2, legs_window: 40}   # S1, P4
+  structure_score: {atr_scale: 1.0}                                    # S2: tanh(delta swing / (scale x ATR14))
+  clarity: {legs: 8, noisy_below: 0.40, normal_above: 0.50}            # S3 timeframe ladder, hysteresis
+  retracement: {levels: [0.382, 0.5, 0.618], fail: 0.893, percentiles: [25, 50, 75, 90]}        # P5
+  breaks: {deltas: [0.0, 0.10, 0.25, 0.50], follow_through_atr: 1.0, min_phi: 0.60, default_depth: 0.50}  # P6
+  scaled:                                                              # Section 5 (v1.0 fixed values in brackets)
+    impulse_atr: {pct: 60, lo: 1.5, hi: 3.0}                           # T1 (2.0)
+    impulse_eff: {pct: 60, lo: 0.45, hi: 0.75}                         # T2 (0.60)
+    zone_frac: {base: 0.10, lo: 0.05, hi: 0.15}                        # T3 (0.10)
+    stop_buffer: {base: 0.10, lo: 0.05, hi: 0.20}                      # T5 (0.10, gold and S&P only)
+    ladder_expiry: {mult: 1.5, lo: 4, hi: 12}                          # T6 (6 x 4H bars)
+  zone_alt: {atr_period_daily: 20, fraction: 0.25}                     # T4 alternative width: 0.25 x Daily ATR20
+  maturity: {ema_long: 50, ema_fast: 8, ema_slow: 14, stretched_rank: 0.90, exhaustion_body: 0.25}   # S6
+  coil: {atr_short: 5, atr_long: 50, ratio: 0.70, release_range_atr: 2.0, release_clv: 0.6}          # S7
+  context:                                                             # X1 to X5
+    usd_weight: 0.6
+    peer_weight: 0.4
+    peer_corr_min: 0.50
+    breadth_min: 0.30
+    disagree_min: 0.20
+    usd_corr_bars: 60
+    corr_short: 20
+    corr_long: 250
+    corr_break_z: 2.0
+    corr_break_rho: 0.30
+    points: {plus2: 0.30, plus1: 0.10, minus1: -0.10, minus2: -0.30}
+    links: [[EURUSD, GBPUSD], [XAUUSD, USD], [AUDUSD, XAUUSD]]         # USD = the equal weight basket U
+  stability_min_spearman: 0.60                                         # E1 report in the weekly trait file
 
 # ---------------------------------------------------------------- MetaTrader 5 (cfg-0.5.0), read only
 # Attaches to the MT5 terminal already open and logged in. Never sends, changes or closes orders.
@@ -78,28 +153,43 @@ mt5:
   server_time: ny_close       # Forex.com: server clock = New York + 7h (UTC+3 summer, UTC+2 winter); or a fixed hour offset
   symbol_map: {}              # scanner symbol -> MT5 symbol when the broker name differs, e.g. {EURUSD: EURUSD.x}
 
+fx_live:
+  enabled: true
+  include_cfds: true          # real broker CFDs only; custom/imported symbols excluded
+  timeframe: M15             # M15 now; M5 and M1 supported for future use
+  history_bars: 1500         # rolling window; completed bars only
+  min_completed_bars: 250
+  refresh_seconds: 60        # check for new closed bars every minute
+  max_quote_age_seconds: 300
+  output_dir: data/fx_live
+
 journal:
   history_days: 365           # MT5 deal history window for the journal page
 
+# ---------------------------------------------------------------- structure (msema-1, cfg-0.17.0)
+# Main and internal swing structure, read by market_structure.py, the Pine template and the MT5 template.
+# mode: "ATR Only" | "Fixed Only" | "Max of ATR/Fixed". Ticks are each instrument's tick.
+structure:
+  equal_tolerance_ticks: 5
+  internal: {left_bars: 2, right_bars: 2, use_atr: true, atr_length: 14, atr_mult: 1.0, fixed_ticks: 5,  mode: "Max of ATR/Fixed"}
+  main:     {left_bars: 4, right_bars: 4, use_atr: true, atr_length: 14, atr_mult: 1.5, fixed_ticks: 10, mode: "Max of ATR/Fixed"}
+
 # ---------------------------------------------------------------- features (v1.0 values)
 features:
-  pivot_width: 2               # impulses, chart patterns and the trend line
-  structure:                   # cfg-0.13.0: trend, C1, C6, Weekly and Daily POI
-    pivot_width: 3             # bars each side that do not exceed the swing
-    reaction_atr: 1.5          # price must move this many ATRs away before the swing counts
-    poi_atr: 0.5               # POI clustering radius, x Daily ATR
   ema_daily: [20, 50]
   ema_2h: [8, 14]
   atr_period: 14
   impulse:
-    max_age_4h_bars: 6        # B confirmed within the most recent six completed 4H bars
+    max_age_4h_bars: null     # cfg-0.18.0: no limit on the pullback (was 6 = B confirmed within the last six 4H bars, ~24h)
     min_span_bars: 3
     max_span_bars: 30
     min_atr_mult: 2.0
     min_efficiency: 0.60
-    void_beyond_origin: true  # scanner test default: drop an impulse once a 4H close passes A
+    void_beyond_origin: false # cfg-0.19.0: off; was true (drop an impulse once a 4H close passes A)
+    invalidate_daily_close_fib: 0.786   # cfg-0.19.0 [OWNER]: a Daily CLOSE beyond the 78.6% kills the setup (not a wick)
   zone_atr_fraction: 0.10
   zone_min_ticks: 2
+  c3_zone: [0.382, 0.618]           # cfg-0.20.0 [OWNER]: C3 = 2H close anywhere in this retracement band (+/- ATR width); null = level lines only
   fib_levels: [0.382, 0.5, 0.618]   # 0.5 and 0.618 are the golden levels (A setups, B without C2)
   plan:                       # cfg-0.8.0: reference levels shown on the dashboard, from the impulse
     stop_fibs: [0.786, 0.89]
@@ -133,18 +223,27 @@ features:
 
 # ---------------------------------------------------------------- psychological grid (Addendum Section 5)
 # zone_half_width: fixed half-width in price units for the zone drawn around every major and mid level
-# (FX 10 pips = 0.0010; JPY pairs 10 pips = 0.10). null = not set by owner yet: that instrument keeps
+# (FX 15 pips = 0.0015; JPY pairs 15 pips = 0.15). Optional mid_zone_half_width overrides it at mid
+# levels only (cfg-0.11.0); left out = mids use zone_half_width. Optional pattern_half_width (cfg-0.12.0) sizes
+# chart patterns (features.chart_patterns) instead of zone_half_width. null = not set by owner yet: that instrument keeps
 # the ATR width (max(2 ticks, 0.10 x 4H ATR)) and every row carries a "zone width not set" flag.
-# pattern_zone_half_width (optional): width that chart_patterns multiples scale from; defaults to
-# zone_half_width. Gold and S&P keep 20, FX 15 pips, so narrowing the zones did not change pattern detection.
-# near_zone_width (optional, cfg-0.12.0): band beyond the zone edge; a close in it lists the setup as
-# developing ("near zone"), never graded. Not set = off.
+# ---------------------------------------------------------------- trade plan (cfg-0.14.0)
+# Spec: Development/planning/specs/trade-plan-rr-grade_spec.md. Keys: fx, jpy (JPY pairs), gold, spx, ndx, oil, copper.
+trade_plan:
+  entry_width: {fx: 0.0010, jpy: 0.10, gold: 2.00, spx: 5.00, ndx: 20.00, oil: 1.00, copper: 0.05}   # [OWNER] 10 pips FX, $2 gold, 20 ES ticks, $1 oil (oil: confirm); copper [IMPL] ~1% like oil; ndx [IMPL] 80 NQ ticks (spx x 3.5)
+  # cfg-0.19.0 [OWNER]: split entry, smallest at 38.2, largest at 61.8 (shares 1:2:3 are [IMPL]); R:R < 3 = caution flag only
+  scale_in: {levels: [0.382, 0.5, 0.618], weights: [1, 2, 3]}
+  min_stop_atr: 0.5   # [OWNER cfg-0.23.0] stop must be at least 0.5 x ATR(14) of the stop's timeframe from the worst entry
+  stop_buffer: {fx: 0.0003, jpy: 0.03, gold: 1.00, spx: 1.00, ndx: 4.00, oil: 0.10, copper: 0.005}  # [IMPL] beyond the swing or Fib stop; owner to confirm
+
 grids:
-  fx:   {major: 0.0500, mid: 0.0250, zone_half_width: 0.0010, pattern_zone_half_width: 0.0015, near_zone_width: 0.0010}
-  jpy:  {major: 5.00,   mid: 2.50,   zone_half_width: 0.10,   pattern_zone_half_width: 0.15,   near_zone_width: 0.10}
-  gold: {major: 100,    mid: 50,     zone_half_width: 10, pattern_zone_half_width: 20}  # +/-$10 = +/-100 pips; patterns unchanged
-  spx:  {major: 100,    mid: 50,     zone_half_width: 10, pattern_zone_half_width: 20}  # +/-10 points (cfg-0.11.0); patterns unchanged
+  fx:   {major: 0.0500, mid: 0.0250, zone_half_width: 0.0015}
+  jpy:  {major: 5.00,   mid: 2.50,   zone_half_width: 0.15}
+  gold: {major: 100,    mid: 50,     zone_half_width: 10, mid_zone_half_width: 8, pattern_half_width: 20}  # $10 at majors (cfg-0.12.0), $8 at mids (cfg-0.11.0); patterns sized on $20
+  spx:  {major: 100,    mid: 50,     zone_half_width: 20}     # follows gold for now
+  ndx:  {major: 500,    mid: 250,    zone_half_width: 70}     # [IMPL] Nasdaq-100: round 500 / 250 handles; zone = spx x 3.5; grid untested
   oil:  {major: 5.00,   mid: 2.50,   zone_half_width: 1.00}   # gold ratio (20% of major); grid untested
+  copper: {major: 0.50, mid: 0.25,   zone_half_width: 0.10}   # [IMPL] half-dollar majors, quarter mids; gold ratio; grid untested
 
 # ---------------------------------------------------------------- universe (Addendum Section 3)
 # FX pairs are expanded automatically: base/quote from the symbol, tick 0.001 for JPY pairs and
@@ -160,13 +259,18 @@ other_instruments:
   - {symbol: XAUUSD, group: CFD,     tv_symbol: XAUUSD,    tv_exchange: OANDA,    tick: 0.01,  grid: gold, asset: gold, underlying: GOLD, cot: GOLD, short_test: true}
   - {symbol: SPX500, group: CFD,     tv_symbol: SPX500USD, tv_exchange: OANDA,    tick: 0.1,   grid: spx,  asset: spx,  underlying: SPX,  cot: SPX,  short_test: true}
   - {symbol: WTI,    group: CFD,     tv_symbol: WTICOUSD,  tv_exchange: OANDA,    tick: 0.01,  grid: oil,  asset: oil,  underlying: WTI,  cot: WTI}
+  - {symbol: XCUUSD, group: CFD,     tv_symbol: XCUUSD,    tv_exchange: OANDA,    tick: 0.0005, grid: copper, asset: copper, underlying: COPPER, cot: COPPER}
   - {symbol: GC,     group: Futures, tv_symbol: GC,        tv_exchange: COMEX,    fut_contract: 1, tick: 0.1,  grid: gold, asset: gold, underlying: GOLD, cot: GOLD, short_test: true, roll: gc}
   - {symbol: ES,     group: Futures, tv_symbol: ES,        tv_exchange: CME_MINI, fut_contract: 1, tick: 0.25, grid: spx,  asset: spx,  underlying: SPX,  cot: SPX,  short_test: true, roll: es}
   - {symbol: CL,     group: Futures, tv_symbol: CL,        tv_exchange: NYMEX,    fut_contract: 1, tick: 0.01, grid: oil,  asset: oil,  underlying: WTI,  cot: WTI, roll: cl}
+  - {symbol: NQ,     group: Futures, tv_symbol: NQ,        tv_exchange: CME_MINI, fut_contract: 1, tick: 0.25, grid: ndx,  asset: ndx,  underlying: NDX,  cot: NDX, roll: nq}
+  - {symbol: HG,     group: Futures, tv_symbol: HG,        tv_exchange: COMEX,    fut_contract: 1, tick: 0.0005, grid: copper, asset: copper, underlying: COPPER, cot: COPPER, roll: hg}
 
 # Approximate continuous contract roll windows (flag only; verify against exchange calendars)
 roll_rules:
   es: {months: [3, 6, 9, 12], rule: third_friday_minus, days_before: 8}
+  nq: {months: [3, 6, 9, 12], rule: third_friday_minus, days_before: 8}           # same quarterly cycle as ES
+  hg: {months: [3, 5, 7, 9, 12], rule: prior_month_from_day, from_day: 20}         # [IMPL] active months H K N U Z, roll before first notice like GC
   gc: {months: [2, 4, 6, 8, 10, 12], rule: prior_month_from_day, from_day: 20}
   cl: {months: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], rule: day_range, from_day: 15, to_day: 22}
   lookback_daily_bars: 10
@@ -175,6 +279,7 @@ roll_rules:
 cot:
   source: cftc_api            # cftc_api | csv | off
   csv_path: data/cot/cot.csv  # columns: market,report_date,publication_ts(optional),long,short,open_interest,report_family
+  distributed_csv_path: data/cot/cot_distributed.csv  # official local history merged with API releases
   api_base: https://publicreporting.cftc.gov/resource
   datasets:
     TFF: gpe5-46if            # Traders in Financial Futures, futures only
@@ -195,8 +300,10 @@ cot:
     AUD:  {family: TFF,           code: "232741", long: lev_money_positions_long,   short: lev_money_positions_short}
     NZD:  {family: TFF,           code: "112741", long: lev_money_positions_long,   short: lev_money_positions_short}
     SPX:  {family: TFF,           code: "13874A", long: lev_money_positions_long,   short: lev_money_positions_short}
+    NDX:  {family: TFF,           code: "209742", long: lev_money_positions_long,   short: lev_money_positions_short}  # NASDAQ MINI (CME); verify the logged market name
     GOLD: {family: Disaggregated, code: "088691", long: m_money_positions_long_all, short: m_money_positions_short_all}
     WTI:  {family: Disaggregated, code: "067651", long: m_money_positions_long_all, short: m_money_positions_short_all}
+    COPPER: {family: Disaggregated, code: "085692", long: m_money_positions_long_all, short: m_money_positions_short_all}  # COMEX copper #1
   crowded_long: 90
   elevated_long: 80
   neutral_low: 20
@@ -229,16 +336,16 @@ sentiment:
   feeds: []
   #  - {name: Federal Reserve press releases, url: "https://www.federalreserve.gov/feeds/press_all.xml"}
   #  - {name: ECB press releases, url: "https://www.ecb.europa.eu/rss/press.html"}
-  theme_weights:              # asset classes: fx, gold, oil, spx (S&P weights not yet confirmed by owner)
-    central_bank:   {fx: 1.0, gold: 1.0, oil: 0.4, spx: 1.0}
-    inflation:      {fx: 0.8, gold: 0.9, oil: 0.3, spx: 0.8}
-    employment:     {fx: 0.8, gold: 0.8, oil: 0.3, spx: 0.7}
-    growth:         {fx: 0.7, gold: 0.5, oil: 0.7, spx: 0.8}
-    geopolitical:   {fx: 0.4, gold: 0.9, oil: 1.0, spx: 0.5}
-    energy_supply:  {fx: 0.3, gold: 0.2, oil: 1.0, spx: 0.3}
-    trade:          {fx: 0.6, gold: 0.5, oil: 0.5, spx: 0.6}
-    fiscal:         {fx: 0.6, gold: 0.5, oil: 0.2, spx: 0.5}
-    earnings:       {fx: 0.0, gold: 0.0, oil: 0.0, spx: 0.9}
+  theme_weights:              # asset classes: fx, gold, oil, spx, ndx, copper (S&P, Nasdaq and copper weights not yet confirmed by owner; ndx copies spx)
+    central_bank:   {fx: 1.0, gold: 1.0, oil: 0.4, spx: 1.0, ndx: 1.0, copper: 0.5}
+    inflation:      {fx: 0.8, gold: 0.9, oil: 0.3, spx: 0.8, ndx: 0.8, copper: 0.4}
+    employment:     {fx: 0.8, gold: 0.8, oil: 0.3, spx: 0.7, ndx: 0.7, copper: 0.4}
+    growth:         {fx: 0.7, gold: 0.5, oil: 0.7, spx: 0.8, ndx: 0.8, copper: 1.0}
+    geopolitical:   {fx: 0.4, gold: 0.9, oil: 1.0, spx: 0.5, ndx: 0.5, copper: 0.4}
+    energy_supply:  {fx: 0.3, gold: 0.2, oil: 1.0, spx: 0.3, ndx: 0.3, copper: 0.2}
+    trade:          {fx: 0.6, gold: 0.5, oil: 0.5, spx: 0.6, ndx: 0.6, copper: 0.8}
+    fiscal:         {fx: 0.6, gold: 0.5, oil: 0.2, spx: 0.5, ndx: 0.5, copper: 0.4}
+    earnings:       {fx: 0.0, gold: 0.0, oil: 0.0, spx: 0.9, ndx: 0.9, copper: 0.0}
   currency_overrides:
     CAD: {energy_supply: 0.6}
     JPY: {geopolitical: 0.7}
@@ -266,6 +373,7 @@ sentiment:
     NZD:  [RBNZ, Reserve Bank of New Zealand, kiwi, New Zealand]
     GOLD: [gold, bullion, precious metals, XAU]
     OIL:  [oil, crude, WTI, Brent, OPEC, barrels]
+    COPPER: [copper, Comex copper, LME, base metals, industrial metals, XCU]
     SPX:  [S&P, S&P 500, stocks, equities, Wall Street, Nasdaq, Dow, stock market, Fed, Federal Reserve, FOMC, Powell]
   # Headlines of these themes count for the entity even without a direct mention
   entity_auto_themes:

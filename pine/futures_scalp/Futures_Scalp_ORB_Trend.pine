@@ -1,0 +1,310 @@
+//@version=6
+// =============================================================================
+// Futures Scalp: Open Range Breakout, Trend leg  (Pine v6 indicator; signals only, no orders)
+// Python source : futures_scalp_scanner.py  orb_trades() "ORB Trend" rows   SCALP_CODE_VERSION 0.1.0
+//                 (the "ORB MOMO" rows of the same function are in Futures_Scalp_ORB_MOMO.pine)
+// Config        : scalp_config.yaml  version scalp-cfg-0.3.0 (product profiles)
+//                 (setups.orb.switch_to_15m / trend_ext_ticks / trend_ext_atr_mult / trend_stop_ticks /
+//                  trend_targets_ticks, instruments, indicators.atr_len, timezone, rth)
+// MQL5          : mt5/Scripts/Futures_Scalp_ORB_Trend.mq5 (generated from mt5/templates/scalp/ORB_Trend.mql)
+// STATUS        : UNVERIFIED IN TRADINGVIEW. Written without a Pine compiler or runtime.
+//                 Compile in the Pine Editor and compare against Python output before use.
+// -----------------------------------------------------------------------------
+// Evaluation model: every confirmed 5-minute chart bar is one Python scan with asof = that bar's
+//   close (open time + 5 minutes). Python's "now" in orb_trades() is that asof. Signals are gated by
+//   barstate.isconfirmed. No request.security is used.
+// Chart: 5-minute, continuous front month (ES1!, NQ1!, CL1!, GC1!), back-adjustment off, full
+//   electronic session (Python: tvDatafeed fut_contract=1).
+// Session / timezone: reproduced as Python does it. now = asof in the config timezone (default
+//   America/New_York, DST from TradingView's tz database). The day is now's local calendar date.
+//   rth_open, rth_close and switch_to_15m are built with timestamp(tz, y, m, d, hh, mm), the same
+//   as Python's (day + HH:MM).tz_localize(tz). Scan only when rth_open < now <= rth_close.
+//   orb_end = switch_to_15m when now >= switch, else rth_open + 5 minutes; nothing before orb_end.
+//   Range bars: open time in [rth_open, orb_end); the last range bar must close at or after
+//   orb_end. Break bars: open time >= orb_end; the first break decides the side (a bar breaking
+//   both ways counts as long). The range switches from 5m to 15m at 09:45 as in Python.
+// Rows: only when the break happened before the latest bar (a break on the latest bar is an ORB
+//   MOMO TRIGGERED row in Python and no Trend row). The extension needed is trend_ext_ticks x tick,
+//   or for products listed in trend_ext_atr_mult (ES only) the larger of that and mult x ATR(5m) on
+//   the latest bar. From the first bar (break bar included) whose extension reaches it, any touch of
+//   the ORB edge before the latest bar means the limit already filled: no row. Otherwise AT LEVEL
+//   when the latest bar touches the edge, else ARMED. Stop = edge -/+ min(trend_stop_ticks,
+//   50% ORB height in ticks) x tick. bar_time = latest bar.
+// Indicators: ATR Wilder seeded with the mean of the first n true ranges from the second bar
+//   (scanner.atr). Hand-written because ta.atr seeds differently.
+// Rounding: Instrument.rt() half-even to the rule tick then decimals; risk_ticks / risk_usd
+//   half-even at 1 and 2 decimals.
+// Output fields: status (2 AT LEVEL, 3 ARMED, 0 none), side (+1/-1), entry, stop, target1,
+//   target2, risk_ticks, risk_usd, bar_time_utc; orb_high / orb_low for the range.
+// Alerts: per side and status, fired when the (status, bar_time) key is new. ARMED alerts are
+//   extra (Python toasts only AT LEVEL); every bar is a new key here.
+// Not reproduced: the 1,200-bar fetch window (ATR seed), CSV / JSON output, toasts, loop,
+//   stale-feed warnings. Python's live loop can scan between bar closes; Pine scans at closes only.
+// =============================================================================
+indicator("Futures Scalp ORB Trend", shorttitle="FS ORB Trend", overlay=true, max_bars_back=500)
+
+// ---------- Inputs: product profile (scalp_config.yaml instruments) ----------
+string G_PROD = "Product profile (instruments)"
+string productIn = input.string("Auto", "Product", options=["Auto", "ES", "NQ", "CL", "GC", "HG", "MES", "MNQ", "MCL", "MGC", "MHG", "XTIUSD", "XAUUSD", "XCUUSD"], group=G_PROD, tooltip="Auto uses the chart root. scalp-cfg-0.3.0 rule families: XTIUSD (OANDA WTICOUSD) = CL, XAUUSD = GC, XCUUSD and HG = CL rules with the copper tick. Micros (MES, MNQ, MCL, MGC, MHG) use the parent rules and tick_value / 10. CFD risk_usd is for a futures-sized position (1,000 bbl, 100 oz, 25,000 lb), as in Python.")
+float tickES = input.float(0.25, "tick ES", inline="tick1", group=G_PROD)
+float tickNQ = input.float(0.25, "NQ", inline="tick1", group=G_PROD)
+float tickCL = input.float(0.01, "tick CL", inline="tick2", group=G_PROD)
+float tickGC = input.float(0.10, "GC", inline="tick2", group=G_PROD)
+float tvES = input.float(12.50, "tick_value ES", inline="tv1", group=G_PROD)
+float tvNQ = input.float(5.00, "NQ", inline="tv1", group=G_PROD)
+float tvCL = input.float(10.00, "tick_value CL", inline="tv2", group=G_PROD)
+float tvGC = input.float(10.00, "GC", inline="tv2", group=G_PROD)
+float tickCU = input.float(0.0005, "tick HG / XCUUSD", inline="tick3", group=G_PROD)
+float tvCU = input.float(12.50, "tick_value", inline="tick3", group=G_PROD)
+
+// ---------- Inputs: timezone, RTH, indicators ----------
+string G_TZ = "timezone / rth / indicators"
+string tzIn = input.string("America/New_York", "timezone", group=G_TZ)
+string rthOpenIn = input.string("09:30", "rth.open (HH:MM)", group=G_TZ)
+string rthCloseIn = input.string("16:00", "rth.close (HH:MM)", group=G_TZ)
+int atrLen = input.int(14, "atr_len", minval=1, group=G_TZ)
+
+// ---------- Inputs: setups.orb (Trend keys) ----------
+string G_SET = "setups.orb"
+string switchIn = input.string("09:45", "switch_to_15m (HH:MM)", group=G_SET)
+int extES = input.int(40, "trend_ext_ticks ES", inline="ex1", group=G_SET)
+int extNQ = input.int(160, "NQ", inline="ex1", group=G_SET)
+int extCL = input.int(25, "trend_ext_ticks CL", inline="ex2", group=G_SET)
+int extGC = input.int(20, "GC", inline="ex2", group=G_SET)
+float extAtrES = input.float(2.0, "trend_ext_atr_mult ES", inline="ea1", group=G_SET, tooltip="0 = product not listed in trend_ext_atr_mult (config lists ES only)")
+float extAtrNQ = input.float(0.0, "NQ", inline="ea1", group=G_SET)
+float extAtrCL = input.float(0.0, "trend_ext_atr_mult CL", inline="ea2", group=G_SET)
+float extAtrGC = input.float(0.0, "GC", inline="ea2", group=G_SET)
+int stopES = input.int(16, "trend_stop_ticks ES", inline="st1", group=G_SET)
+int stopNQ = input.int(40, "NQ", inline="st1", group=G_SET)
+int stopCL = input.int(10, "trend_stop_ticks CL", inline="st2", group=G_SET)
+int stopGC = input.int(20, "GC", inline="st2", group=G_SET)
+int tg1ES = input.int(8, "trend_targets_ticks ES", inline="tgES", group=G_SET, tooltip="Second value 0 = no second target")
+int tg2ES = input.int(16, "", inline="tgES", group=G_SET)
+int tg1NQ = input.int(20, "trend_targets_ticks NQ", inline="tgNQ", group=G_SET)
+int tg2NQ = input.int(40, "", inline="tgNQ", group=G_SET)
+int tg1CL = input.int(10, "trend_targets_ticks CL", inline="tgCL", group=G_SET)
+int tg2CL = input.int(20, "", inline="tgCL", group=G_SET)
+int tg1GC = input.int(20, "trend_targets_ticks GC", inline="tgGC", group=G_SET)
+int tg2GC = input.int(30, "", inline="tgGC", group=G_SET)
+
+// ---------- Helpers mirroring Python ----------
+roundHalfEven(float x) =>
+    float f = math.floor(x)
+    float diff = x - f
+    diff > 0.5 ? f + 1 : diff < 0.5 ? f : f % 2 == 0 ? f : f + 1
+
+pyRound(float x, int nd) =>
+    float p = math.pow(10, nd)
+    roundHalfEven(x * p) / p
+
+tickDecimals(float tk) =>
+    int d = 0
+    while d < 10 and math.abs(tk * math.pow(10, d) - math.round(tk * math.pow(10, d))) > 1e-9
+        d += 1
+    d
+
+rt(float px, float tk, int dec) =>
+    pyRound(roundHalfEven(px / tk) * tk, dec)
+
+makeSignal(int sgn, float entry, float stop, float t1, float t2, float tk, int dec, float tv) =>
+    float e = rt(entry, tk, dec)
+    float s = na(stop) ? na : rt(stop, tk, dec)
+    float g1 = na(t1) ? na : rt(e + sgn * t1 * tk, tk, dec)
+    float g2 = na(t2) ? na : rt(e + sgn * t2 * tk, tk, dec)
+    float risk = na(s) ? na : pyRound(math.abs(e - s) / tk, 1)
+    float usd = na(risk) ? na : pyRound(risk * tv, 2)
+    [e, s, g1, g2, risk, usd]
+
+pick(string p, float es, float nq, float cl, float gc) =>
+    p == "ES" ? es : p == "NQ" ? nq : p == "CL" ? cl : gc
+
+hmPart(string s, int idx) =>
+    int(str.tonumber(array.get(str.split(s, ":"), idx)))
+
+pyAtr(int n) =>
+    var int cnt = 0
+    var float acc = 0.0
+    var float val = na
+    float tr = math.max(high - low, math.abs(high - close[1]), math.abs(low - close[1]))
+    cnt += 1
+    int t = cnt - 1
+    if t >= 1
+        if t < n
+            acc += tr
+        else if t == n
+            acc += tr
+            val := acc / n
+        else
+            val := ((n - 1) * val + tr) / n
+    val
+
+statusName(int s) =>
+    s == 1 ? "TRIGGERED" : s == 2 ? "AT LEVEL" : s == 3 ? "ARMED" : s == 4 ? "WATCH" : ""
+
+fmtPx(float x) =>
+    na(x) ? "" : str.tostring(x)
+
+// ---------- Product profile and chart checks ----------
+// scalp-cfg-0.3.0: OANDA CFDs and HG take the futures rule family (XTIUSD = CL, XAUUSD = GC, XCUUSD and HG = CL
+// with the copper tick); micro roots take the parent rules with tick_value / 10.
+string rootIn = productIn == "Auto" ? syminfo.root : productIn
+string root = rootIn == "WTICOUSD" ? "XTIUSD" : rootIn
+bool isMicro = root == "MES" or root == "MNQ" or root == "MCL" or root == "MGC" or root == "MHG"
+string prod = isMicro ? str.substring(root, 1) : root
+bool isCopper = prod == "HG" or prod == "XCUUSD"
+string fam = prod == "XTIUSD" or isCopper ? "CL" : prod == "XAUUSD" ? "GC" : prod
+if fam != "ES" and fam != "NQ" and fam != "CL" and fam != "GC"
+    runtime.error("Product profile: chart root " + syminfo.root + " is not ES, NQ, CL, GC, HG, their micros, XTIUSD (WTICOUSD), XAUUSD or XCUUSD. Pick the product in the inputs.")
+if timeframe.in_seconds() != 300
+    runtime.error("Use a 5-minute chart: orb_trades() scans completed 5m bars.")
+float tick = isCopper ? tickCU : pick(fam, tickES, tickNQ, tickCL, tickGC)
+float tickValue = (isCopper ? tvCU : pick(fam, tvES, tvNQ, tvCL, tvGC)) * (isMicro ? 0.1 : 1.0)
+int dec = tickDecimals(tick)
+float extTicks = pick(fam, extES, extNQ, extCL, extGC)
+float extAtrMult = pick(fam, extAtrES, extAtrNQ, extAtrCL, extAtrGC)
+float stopTicks = pick(fam, stopES, stopNQ, stopCL, stopGC)
+float tg1 = pick(fam, tg1ES, tg1NQ, tg1CL, tg1GC)
+float tg2raw = pick(fam, tg2ES, tg2NQ, tg2CL, tg2GC)
+float tg2 = tg2raw > 0 ? tg2raw : na
+int openH = hmPart(rthOpenIn, 0)
+int openM = hmPart(rthOpenIn, 1)
+int closeH = hmPart(rthCloseIn, 0)
+int closeM = hmPart(rthCloseIn, 1)
+int swH = hmPart(switchIn, 0)
+int swM = hmPart(switchIn, 1)
+
+// ---------- Indicators ----------
+float atr5 = pyAtr(atrLen)
+
+// ---------- Scan (orb_trades, Trend rows) ----------
+int status = 0
+int side = 0
+float entry = na
+float stop = na
+float target1 = na
+float target2 = na
+float riskTicks = na
+float riskUsd = na
+float barTime = na
+float orbHigh = na
+float orbLow = na
+string noteTxt = ""
+
+int asof = time + 300000
+int yy = year(asof, tzIn)
+int mo = month(asof, tzIn)
+int dd = dayofmonth(asof, tzIn)
+int rthOpenT = timestamp(tzIn, yy, mo, dd, openH, openM, 0)
+int rthCloseT = timestamp(tzIn, yy, mo, dd, closeH, closeM, 0)
+int switchT = timestamp(tzIn, yy, mo, dd, swH, swM, 0)
+
+if barstate.isconfirmed and rthOpenT < asof and asof <= rthCloseT
+    int orbEnd = asof >= switchT ? switchT : rthOpenT + 300000
+    if asof >= orbEnd
+        int nb = 0
+        while nb <= bar_index and time[nb] >= rthOpenT
+            nb += 1
+        float hi = na
+        float lo = na
+        int lastRngT = na
+        int brkOff = -1
+        int brkSide = 0
+        int o = nb - 1
+        while o >= 0
+            int tt = time[o]
+            if tt < orbEnd
+                hi := na(hi) ? high[o] : math.max(hi, high[o])
+                lo := na(lo) ? low[o] : math.min(lo, low[o])
+                lastRngT := tt
+            else if brkOff < 0
+                if high[o] > hi
+                    brkOff := o
+                    brkSide := 1
+                else if low[o] < lo
+                    brkOff := o
+                    brkSide := -1
+            o -= 1
+        if not na(lastRngT) and lastRngT + 300000 >= orbEnd
+            orbHigh := hi
+            orbLow := lo
+            if brkOff > 0
+                float edge = brkSide == 1 ? hi : lo
+                float height = hi - lo
+                float need = extTicks * tick
+                if extAtrMult > 0 and not na(atr5)
+                    need := math.max(need, extAtrMult * atr5)
+                // First bar from the break bar onward whose extension reaches the need
+                int j0 = -1
+                float farMax = na
+                int a = brkOff
+                while a >= 0
+                    float far = brkSide == 1 ? high[a] - edge : edge - low[a]
+                    farMax := na(farMax) ? far : math.max(farMax, far)
+                    if j0 < 0 and far >= need
+                        j0 := a
+                    a -= 1
+                if j0 >= 0
+                    // Bars after j0: a touch before the latest bar means the limit already filled
+                    bool filledEarlier = false
+                    int b = j0 - 1
+                    while b >= 1
+                        if brkSide == 1 ? low[b] <= edge : high[b] >= edge
+                            filledEarlier := true
+                        b -= 1
+                    if not filledEarlier
+                        bool at = j0 > 0 and (brkSide == 1 ? low <= edge : high >= edge)
+                        float stTicks = math.min(stopTicks, 0.5 * height / tick)
+                        float stopRaw = edge - brkSide * stTicks * tick
+                        [e, s, g1, g2, rk, usd] = makeSignal(brkSide, edge, stopRaw, tg1, tg2, tick, dec, tickValue)
+                        status := at ? 2 : 3
+                        side := brkSide
+                        entry := e
+                        stop := s
+                        target1 := g1
+                        target2 := g2
+                        riskTicks := rk
+                        riskUsd := usd
+                        barTime := time
+                        noteTxt := (orbEnd == switchT ? "15m" : "5m") + " ORB " + str.tostring(rt(lo, tick, dec)) + "-" + str.tostring(rt(hi, tick, dec)) + "; break ran " + str.tostring(farMax / tick, "#") + " ticks (need " + str.tostring(need / tick, "#") + "); stop " + str.tostring(stTicks, "#") + " ticks (rule ticks or 50% ORB, smaller)"
+
+// ---------- Plots named like the Python Signal fields ----------
+plot(status, "status", display=display.data_window)
+plot(side, "side", display=display.data_window)
+plot(entry, "entry", color=color.aqua, style=plot.style_circles, linewidth=2, display=display.pane + display.data_window)
+plot(stop, "stop", color=color.red, style=plot.style_cross, display=display.pane + display.data_window)
+plot(target1, "target1", color=color.lime, style=plot.style_circles, display=display.data_window)
+plot(target2, "target2", display=display.data_window)
+plot(riskTicks, "risk_ticks", display=display.data_window)
+plot(riskUsd, "risk_usd", display=display.data_window)
+plot(barTime, "bar_time_utc", display=display.data_window)
+plot(orbHigh, "orb_high", color=color.new(color.silver, 30), style=plot.style_linebr, display=display.pane + display.data_window)
+plot(orbLow, "orb_low", color=color.new(color.silver, 30), style=plot.style_linebr, display=display.pane + display.data_window)
+plot(atr5, "atr_5m", display=display.data_window)
+
+plotshape(status == 2 and side == 1, "Long AT LEVEL", shape.triangleup, location.belowbar, color=color.green, size=size.small, text="ORB-T L", display=display.pane)
+plotshape(status == 2 and side == -1, "Short AT LEVEL", shape.triangledown, location.abovebar, color=color.red, size=size.small, text="ORB-T S", display=display.pane)
+
+// ---------- Alerts: new (status, bar_time) keys per side ----------
+var float lastKeyL = 0.0
+var float lastKeyS = 0.0
+float key = status > 0 ? status * 1e13 + barTime : 0.0
+bool newL = status > 0 and side == 1 and key != lastKeyL
+bool newS = status > 0 and side == -1 and key != lastKeyS
+if status > 0 and side == 1
+    lastKeyL := key
+if status > 0 and side == -1
+    lastKeyS := key
+alertcondition(newL and status == 2, "ORB Trend long AT LEVEL", 'Futures scalp ORB Trend: long AT LEVEL on {{ticker}}, limit at ORB high {{plot("entry")}}, stop {{plot("stop")}}.')
+alertcondition(newS and status == 2, "ORB Trend short AT LEVEL", 'Futures scalp ORB Trend: short AT LEVEL on {{ticker}}, limit at ORB low {{plot("entry")}}, stop {{plot("stop")}}.')
+alertcondition(newL and status == 3, "ORB Trend long ARMED", 'Futures scalp ORB Trend: long ARMED on {{ticker}}, limit at ORB high {{plot("entry")}}.')
+alertcondition(newS and status == 3, "ORB Trend short ARMED", 'Futures scalp ORB Trend: short ARMED on {{ticker}}, limit at ORB low {{plot("entry")}}.')
+
+// ---------- Panel: last confirmed scan ----------
+var string panelText = "No scan yet"
+if barstate.isconfirmed and (barstate.islastconfirmedhistory or barstate.isrealtime)
+    string row = status == 0 ? "no setup" : statusName(status) + "  " + (side == 1 ? "long" : "short") + "  Limit  entry " + fmtPx(entry) + "  stop " + fmtPx(stop) + "  targets " + fmtPx(target1) + (na(target2) ? "" : ", " + fmtPx(target2)) + "  risk " + fmtPx(riskTicks) + "t $" + fmtPx(riskUsd) + "  bar " + str.format_time(time, "yyyy-MM-dd HH:mm", "UTC") + "Z\n" + noteTxt
+    panelText := "ORB Trend " + root + " (" + tzIn + " " + rthOpenIn + "-" + rthCloseIn + ")\n" + row
+var table panel = table.new(position.top_right, 1, 1, bgcolor=color.new(color.black, 15))
+if barstate.islast
+    table.cell(panel, 0, 0, panelText, text_color=color.white, text_size=size.small, text_halign=text.align_left)

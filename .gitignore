@@ -10,9 +10,24 @@ output/
 logs/
 data/
 
+# Data dumps
+*.dump
+*.sql
+*.parquet
+*.feather
+*.h5
+*.hdf5
+dumps/
+data_dump/
+data_dumps/
+
 # Secrets
 .env
+*.env
+.env.*
 
 # Trade gate: local account list and approved tickets (never pushed)
 accounts.yaml
+accounts*.yaml
+!accounts.example.yaml
 tickets/

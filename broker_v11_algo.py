@@ -32,6 +32,8 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 import numpy as np
 import pandas as pd
 
+import market_structure as ms  # structure msema-1 (Work/dev/decisions/0004)
+
 # ==============================================================================
 # CONFIG
 # ==============================================================================
@@ -71,7 +73,13 @@ class StrategyConfig:
     max_quote_age_seconds: int = 5  # live trading guard only; backtests use their own clock
 
     # ---- Feature test defaults (Sections 2 to 4) ----
-    pivot_width: int = 2
+    # Swing structure msema-1 (market_structure.py). Main swings: structure, Daily bias invalidation,
+    # 4H structural exit and stop anchor, 2H trail. Internal swings: 4H impulse A/B and trend line anchors.
+    # Replaces pivot_width = 2 (strict 2-bar pivots for every role).
+    structure_version: str = ms.STRUCTURE_VERSION
+    swing_main: tuple = tuple(ms.DEFAULTS["main"].items())
+    swing_internal: tuple = tuple(ms.DEFAULTS["internal"].items())
+    equal_tolerance_ticks: int = ms.DEFAULTS["equal_tolerance_ticks"]
     daily_ema_periods: tuple = (20, 50)
     h2_ema_periods: tuple = (8, 14)
     atr_period: int = 14
@@ -475,46 +483,93 @@ class Pivot:
 
 
 class PivotTracker:
-    """Strict pivots with `width` bars on each side. A pivot at bar k is usable only at the
-    close of bar k+width. Ties do not qualify; a bar that is both high and low is discarded.
-    Maintains an alternating H/L sequence: consecutive same type keeps the more extreme
-    (the earlier one on equal prices)."""
+    """Swing structure msema-1, one completed bar at a time: the state machine of
+    market_structure.find_swings (rules 1-4 there), stepped per bar so a backtest stays linear.
+    A candidate swing is committed only when price moves away from it by
+    max(ATR[k] x atr_mult, fixed_ticks x tick) and is cancelled by a new extreme first. A swing is
+    usable from the close of its confirming bar (`confirm_idx`). `alt` is the alternating H/L
+    sequence: a same-side swing replaces the last one only when strictly more extreme."""
 
-    def __init__(self, width: int = 2):
-        self.width = width
+    def __init__(self, lv: "ms.SwingLevel", tick: float):
+        self.lv, self.tick = lv, float(tick)
         self.alt: list[Pivot] = []
+        self.atr: list[float] = []          # Wilder ATR(lv.atr_length), the series of ms.wilder_atr
+        self._tr_sum = 0.0
+        self._hA = self._lA = False
+        self._hP = self._hD = self._lP = self._lD = 0.0
+        self._hK = self._lK = -1
+        self._last_k = -1
 
-    def update(self, highs, lows, open_ns, close_ns) -> list[tuple[Pivot, bool]]:
-        """Call after appending the newest completed bar. Returns [(pivot, appended_to_alt)]."""
-        w = self.width
-        j = len(highs) - 1
-        k = j - w
-        if k - w < 0:
-            return []
-        neighbours = [i for i in range(k - w, k + w + 1) if i != k]
-        is_high = all(highs[k] > highs[i] for i in neighbours)
-        is_low = all(lows[k] < lows[i] for i in neighbours)
-        if is_high == is_low:  # neither, or both (both are discarded)
-            return []
-        kind = "H" if is_high else "L"
-        p = Pivot(kind, k, highs[k] if is_high else lows[k], open_ns[k], j, close_ns[j])
-        return [(p, self._add(p))]
+    def _step_atr(self, highs, lows, closes) -> None:
+        j, n = len(highs) - 1, self.lv.atr_length
+        if j == 0:
+            self.atr.append(float("nan"))
+            return
+        pc = closes[j - 1]
+        tr = max(highs[j] - lows[j], abs(highs[j] - pc), abs(lows[j] - pc))
+        if j < n:
+            self._tr_sum += tr
+            self.atr.append(float("nan"))
+        elif j == n:
+            self._tr_sum += tr
+            self.atr.append(self._tr_sum / n)
+        else:
+            self.atr.append(((n - 1) * self.atr[-1] + tr) / n)
 
-    def _add(self, p: Pivot) -> bool:
-        if self.alt and self.alt[-1].kind == p.kind:
+    def _commit(self, kind: str, k: int, price: float, j: int, open_ns, close_ns, out) -> bool:
+        p = Pivot(kind, k, price, int(open_ns[k]), j, int(close_ns[j]))
+        if self.alt and self.alt[-1].kind == kind:
             last = self.alt[-1]
-            more_extreme = p.price > last.price if p.kind == "H" else p.price < last.price
-            if more_extreme:
-                self.alt[-1] = p
-            return False
-        self.alt.append(p)
+            if not (price > last.price if kind == "H" else price < last.price):
+                return False
+            self.alt[-1] = p
+            out.append((p, False))
+        else:
+            self.alt.append(p)
+            out.append((p, True))
+        self._last_k = k
         return True
+
+    def update(self, highs, lows, closes, open_ns, close_ns) -> list[tuple[Pivot, bool]]:
+        """Call after appending the newest completed bar. Returns [(committed swing, appended_to_alt)];
+        appended is False when the swing replaced the last same-side swing."""
+        self._step_atr(highs, lows, closes)
+        L, R = self.lv.left_bars, self.lv.right_bars
+        j = len(highs) - 1
+        out: list[tuple[Pivot, bool]] = []
+        if j >= L + R:
+            k = j - R
+            if k > self._last_k:
+                ph, pl = highs[k], lows[k]
+                is_h = all(ph > highs[k - i] for i in range(1, L + 1)) and all(ph >= highs[k + i] for i in range(1, R + 1))
+                is_l = all(pl < lows[k - i] for i in range(1, L + 1)) and all(pl <= lows[k + i] for i in range(1, R + 1))
+                if is_h and (not self._hA or ph >= self._hP):
+                    self._hA, self._hP, self._hK = True, float(ph), k
+                    self._hD = ms.confirmation_distance(self.atr[k], self.lv, self.tick)
+                if is_l and (not self._lA or pl <= self._lP):
+                    self._lA, self._lP, self._lK = True, float(pl), k
+                    self._lD = ms.confirmation_distance(self.atr[k], self.lv, self.tick)
+        if self._hA:
+            if highs[j] > self._hP:
+                self._hA = False
+            elif lows[j] <= self._hP - self._hD:
+                if self._commit("H", self._hK, self._hP, j, open_ns, close_ns, out) and self._lA and self._lK <= self._hK:
+                    self._lA = False
+                self._hA = False
+        if self._lA:
+            if lows[j] < self._lP:
+                self._lA = False
+            elif highs[j] >= self._lP + self._lD:
+                if self._commit("L", self._lK, self._lP, j, open_ns, close_ns, out) and self._hA and self._hK <= self._lK:
+                    self._hA = False
+                self._lA = False
+        return out
 
 
 class TFState:
     """Rolling state for one timeframe of one symbol."""
 
-    def __init__(self, name: str, ema_periods, atr_period: int, pivot_width: int):
+    def __init__(self, name: str, ema_periods, atr_period: int, levels: dict, tick: float, tol: float):
         self.name = name
         self.o, self.h, self.l, self.c = [], [], [], []
         self.ask_h, self.ask_l = [], []
@@ -522,7 +577,8 @@ class TFState:
         self.emas = {n: EMA(n) for n in ema_periods}
         self.atr = WilderATR(atr_period)
         self.atr_hist: list[float | None] = []
-        self.pivots = PivotTracker(pivot_width)
+        self.tol = tol                                     # equal tolerance: HH/HL vs EH/EL
+        self.swings = {k: PivotTracker(lv, tick) for k, lv in levels.items()}   # "main", "internal"
 
     def add_bar(self, o, h, l, c, ask_h, ask_l, open_ns, close_ns):
         self.o.append(o); self.h.append(h); self.l.append(l); self.c.append(c)
@@ -531,7 +587,8 @@ class TFState:
         for e in self.emas.values():
             e.update(c)
         self.atr_hist.append(self.atr.update(h, l, c))
-        return self.pivots.update(self.h, self.l, self.open_ns, self.close_ns)
+        self.swings["internal"].update(self.h, self.l, self.c, self.open_ns, self.close_ns)
+        return self.swings["main"].update(self.h, self.l, self.c, self.open_ns, self.close_ns)  # main drives the trail
 
     @property
     def n(self) -> int:
@@ -548,26 +605,20 @@ class TFState:
         return (self.n >= warmup and self.atr_now is not None
                 and all(e.value is not None for e in self.emas.values()))
 
-    def latest(self, kind: str) -> Pivot | None:
-        for p in reversed(self.pivots.alt):
+    def latest(self, kind: str, level: str = "main") -> Pivot | None:
+        for p in reversed(self.swings[level].alt):
             if p.kind == kind:
                 return p
         return None
 
-    def last_two(self, kind: str) -> list[Pivot]:
-        out = [p for p in self.pivots.alt if p.kind == kind][-2:]
+    def last_two(self, kind: str, level: str = "main") -> list[Pivot]:
+        out = [p for p in self.swings[level].alt if p.kind == kind][-2:]
         return out if len(out) == 2 else []
 
     def structure(self) -> int:
-        """+1 when the latest two confirmed highs AND lows are rising, -1 when both falling, else 0."""
-        hs, ls = self.last_two("H"), self.last_two("L")
-        if not hs or not ls:
-            return 0
-        if hs[1].price > hs[0].price and ls[1].price > ls[0].price:
-            return 1
-        if hs[1].price < hs[0].price and ls[1].price < ls[0].price:
-            return -1
-        return 0
+        """Main swings: +1 when the latest two highs AND lows are rising (HH + HL), -1 when both falling
+        (LH + LL), else 0. Within the equal tolerance a swing is EH / EL and counts as neither way."""
+        return ms.direction(self.swings["main"].alt, self.tol)
 
 
 # --------------------------------------------------------------------------- impulse (I01)
@@ -591,7 +642,7 @@ class Impulse:
 
 def find_impulse(tf4: TFState, direction: int, cfg) -> tuple[Impulse | None, str]:
     """Latest qualifying 4H impulse in `direction`. Returns (impulse or None, reason)."""
-    alt = tf4.pivots.alt
+    alt = tf4.swings["internal"].alt          # impulse A/B are internal swings (msema-1 mapping)
     b_kind = "H" if direction == 1 else "L"
     current = tf4.n - 1
     reason = "no recent B pivot"
@@ -647,7 +698,7 @@ def candle_signal(tf2: TFState, direction: int, tick: float, cfg) -> bool:
 # --------------------------------------------------------------------------- trend line (C6)
 def trendline_ok(tf4: TFState, tf2: TFState, direction: int, zone_w: float) -> bool:
     kind = "L" if direction == 1 else "H"
-    anchors = tf4.last_two(kind)
+    anchors = tf4.last_two(kind, "internal")  # trend line anchors are internal swings
     if not anchors:
         return False
     a1, a2 = anchors
@@ -1093,6 +1144,10 @@ class SymbolState:
         self.base = {c: df[c].to_numpy(dtype=float) for c in QCOLS}
         self.base_row = {int(v): i for i, v in enumerate(to_ns(df.index + self.interval))}
         self.tf_data, self.tf_row, self.tf = {}, {}, {}
+        if spec.tick_size is None:
+            raise MetadataError(f"{symbol}: missing tick_size (needed for msema-1 swing distances)")
+        tick = float(spec.tick_size)
+        levels = {"main": ms.SwingLevel.of(dict(cfg.swing_main)), "internal": ms.SwingLevel.of(dict(cfg.swing_internal))}
         emas = {"D": cfg.daily_ema_periods, "H4": (), "H2": cfg.h2_ema_periods}
         for tf, rule in TF_RULES.items():
             f = resample_quotes(df, rule)
@@ -1100,7 +1155,7 @@ class SymbolState:
             data["open_ns"], data["close_ns"] = to_ns(f.index), to_ns(f["close_time"])
             self.tf_data[tf] = data
             self.tf_row[tf] = {int(v): i for i, v in enumerate(data["close_ns"])}
-            self.tf[tf] = TFState(tf, emas[tf], cfg.atr_period, cfg.pivot_width)
+            self.tf[tf] = TFState(tf, emas[tf], cfg.atr_period, levels, tick, cfg.equal_tolerance_ticks * tick)
         self.event_times = set(self.base_row).union(*(self.tf_row[tf].keys() for tf in TF_RULES))
 
         self.bias = 0
@@ -1815,7 +1870,7 @@ class Backtester:
         for p, appended in new_pivots:
             if p.kind != kind or not appended:
                 continue
-            same = [q for q in h2.pivots.alt if q.kind == kind]
+            same = [q for q in h2.swings["main"].alt if q.kind == kind]
             if len(same) < 2 or (same[-1].price - same[-2].price) * idea.direction <= 0:
                 continue  # needs a higher low (long) or lower high (short)
             raw = D(p.price) - idea.direction * D(self.cfg.trail_atr) * D(h2.atr_now)
@@ -1851,12 +1906,19 @@ def selftest() -> None:
     assert not ok and failing == [Decimal("1.2400")]
     print("PASS one ladder leg outside psychological zone: whole ladder rejected")
 
-    tracker, emitted = PivotTracker(2), []
-    highs, lows = [1.0, 1.1, 1.5, 1.2, 1.1], [0.9, 1.0, 1.3, 1.1, 1.0]
-    for j in range(5):
-        emitted.append(tracker.update(highs[:j + 1], lows[:j + 1], list(range(j + 1)), list(range(1, j + 2))))
-    assert emitted[2] == [] and emitted[3] == [] and emitted[4][0][0].confirm_idx == 4
-    print("PASS pivot at bar k usable only at close of bar k+2")
+    rng = np.random.default_rng(7)
+    c = 1.1 + np.cumsum(rng.standard_t(3, 1500)) * 0.0008
+    hi, lo = c + np.abs(rng.normal(0, 0.0005, 1500)), c - np.abs(rng.normal(0, 0.0005, 1500))
+    for name in ("main", "internal"):
+        lv = ms.SwingLevel.of(ms.DEFAULTS[name])
+        tracker, got = PivotTracker(lv, 0.00001), []
+        for j in range(1500):
+            got += [(p.kind, p.idx, p.price, p.confirm_idx) for p, _ in
+                    tracker.update(hi[:j + 1], lo[:j + 1], c[:j + 1], list(range(j + 1)), list(range(1, j + 2)))]
+        piv = ms.find_swings(hi, lo, c, 0.00001, lv)
+        assert got == [(p.kind, p.k, p.price, p.confirm) for p in piv] and len(piv) > 30, name
+        assert [(p.idx, p.kind) for p in tracker.alt] == [(p.k, p.kind) for p in ms.alternating_upto(piv, 1499)], name
+    print("PASS swing tracker equals market_structure.find_swings (msema-1, main and internal)")
 
     specs["EURUSD"].venue_symbol = None
     try:
@@ -1928,6 +1990,20 @@ def main():
             print(f"    {v:6d}  {k}")
         res.journal.to_csv(os.path.join(args.out, f"journal_{route}.csv"), index=False)
         res.events.to_csv(os.path.join(args.out, f"events_{route}.csv"), index=False)
+        if not args.demo and not res.events.empty:
+            import sys
+            from pathlib import Path
+            shared = str(Path(__file__).resolve().parents[5] / "shared")
+            if shared not in sys.path:
+                sys.path.append(shared)
+            try:
+                from motion_context import context
+            except ImportError:
+                print("Movement context unavailable")
+            else:
+                setups = res.events.loc[res.events["event"] == "SETUP", ["time", "symbol"]].copy()
+                setups["motion"] = [context(s, t)["text"] for t, s in setups.itertuples(index=False, name=None)]
+                setups.to_csv(os.path.join(args.out, f"motion_{route}.csv"), index=False)
         res.equity.to_csv(os.path.join(args.out, f"equity_{route}.csv"), index=False)
 
 

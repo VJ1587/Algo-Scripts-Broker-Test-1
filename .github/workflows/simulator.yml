@@ -1,0 +1,25 @@
+name: Strategy stress simulator
+on:
+  pull_request:
+    paths: ['sim/**', 'tests/test_sim*.py', '.github/workflows/simulator.yml']
+  push:
+    paths: ['sim/**', 'tests/test_sim*.py', '.github/workflows/simulator.yml']
+  workflow_dispatch:
+jobs:
+  offline-validation:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r sim/requirements.txt
+      - run: python -m pytest tests/test_sim.py tests/test_sim_matrix.py tests/test_sim_executive.py tests/test_sim_inputs.py -q
+      - run: python -m sim demo --quick --output output/sim/ci --journal data/sim/ci.sqlite
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulator-validation
+          path: output/sim/ci/

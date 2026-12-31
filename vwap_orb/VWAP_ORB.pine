@@ -1,0 +1,262 @@
+//@version=6
+indicator("NY VWAP Opening Range Retest", shorttitle="NY VWAP", overlay=true, max_labels_count=50)
+// Confirmed candle signals and reference levels; no broker orders.
+int atrLength = input.int(14, "ATR length", minval=1, group="ATR reference levels", display=display.none)
+float stopMult = input.float(1.0, "Stop ATR multiplier", minval=0.01, group="ATR reference levels", display=display.none)
+float bufferMult = input.float(0.1, "Target buffer ATR multiplier", minval=0, group="ATR reference levels", display=display.none)
+bool showRange = input.bool(true, "Opening range lines", group="Chart display", display=display.none)
+bool showRisk = input.bool(false, "Entry / stop / target reference lines", group="Chart display", display=display.none)
+bool showExits = input.bool(false, "Historical SL / TP / EOD markers", group="Chart display", display=display.none)
+bool showPanel = input.bool(true, "Checklist panel", group="Chart display", display=display.none)
+bool showBackground = input.bool(false, "Shade confirmed buyer/seller regime", group="Chart display", display=display.none)
+color vwapColor = input.color(color.orange, "VWAP line color", group="Chart display", display=display.none)
+string volumeSymbol = input.symbol("", "Alternate volume symbol (blank = chart)", group="Volume data", display=display.none, tooltip="Optional proxy volume only. Chart prices still define VWAP, range and ATR. An alternate symbol changes the volume weights and is labeled PROXY VOL. No automatic substitution.")
+bool useProxyVolume = volumeSymbol != ""
+[requestedVolume, requestedTime] = request.security(volumeSymbol, timeframe.period, [volume, time], gaps=barmerge.gaps_on, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+float weightVolume = useProxyVolume ? (requestedTime == time ? requestedVolume : na) : volume
+string tz = "America/New_York"
+if timeframe.in_seconds() != 300
+    runtime.error("Use a standard five-minute chart")
+float atr = ta.atr(atrLength)
+int m = hour(time, tz)*60 + minute(time, tz)
+int dateKey = year(time, tz)*10000 + month(time, tz)*100 + dayofmonth(time, tz)
+bool active = m >= 570 and m < 960
+var int sessionKey = na
+var bool sessionValid = false
+var bool volumeMissing = false
+var float pv = 0
+var float vol = 0
+var float vw = na
+var float oh = na
+var float ol = na
+var int count = 0
+var int d = 0
+var float extreme = na
+var bool pending = false
+var float limit = na
+var float orderAtr = na
+var float orderExtreme = na
+var bool rearm = false
+// Reference lifecycle prevents repeat entries until exit and a fresh checklist.
+var int tradeSide = 0
+var float entry = na
+var float stop = na
+var float target = na
+var int above = 0
+var int below = 0
+var int regimeWait = 0
+var int regime = 0
+bool longQualified = false
+bool shortQualified = false
+bool longTouch = false
+bool shortTouch = false
+bool stopSignal = false
+bool targetSignal = false
+bool sessionExit = false
+bool buyersSignal = false
+bool sellersSignal = false
+if barstate.isconfirmed and active
+    if na(sessionKey) or sessionKey != dateKey
+        sessionKey := dateKey
+        sessionValid := m == 570
+        volumeMissing := false
+        pv := 0
+        vol := 0
+        vw := na
+        oh := na
+        ol := na
+        count := 0
+        d := 0
+        extreme := na
+        pending := false
+        rearm := false
+        tradeSide := 0
+        entry := na
+        stop := na
+        target := na
+        above := 0
+        below := 0
+        regimeWait := 0
+        regime := 0
+    if m != 570 and time-time[1] != 300000
+        sessionValid := false
+        pending := false
+        d := 0
+    // Missing volume must not crash every historical/current session.
+    // Disable this session instead of inventing volume or silently using TWAP.
+    if na(weightVolume) or weightVolume <= 0
+        volumeMissing := true
+        sessionValid := false
+        pending := false
+        d := 0
+        tradeSide := 0
+    if sessionValid
+        bool entered = false
+        // Pending limit, ATR and extreme were known BEFORE this candle opened.
+        if tradeSide == 0 and pending
+            bool touched = d == 1 ? low <= limit : high >= limit
+            if touched
+                float fill = d == 1 ? math.min(open, limit) : math.max(open, limit)
+                float proposedTarget = orderExtreme-d*bufferMult*orderAtr
+                if d*(proposedTarget-fill) > 0
+                    tradeSide := d
+                    entry := fill
+                    stop := fill-d*stopMult*orderAtr
+                    target := proposedTarget
+                    longTouch := d == 1
+                    shortTouch := d == -1
+                    entered := true
+                pending := false
+                d := 0
+                rearm := true
+        if tradeSide != 0
+            bool hitStop = tradeSide == 1 ? low <= stop : high >= stop
+            bool hitTarget = tradeSide == 1 ? high >= target : low <= target
+            // Conservative OHLC lifecycle: stop first; defer entry-bar target.
+            if hitStop or (hitTarget and not entered)
+                stopSignal := hitStop
+                targetSignal := not hitStop
+                tradeSide := 0
+                rearm := true
+                d := 0
+        pv += hlc3*weightVolume
+        vol += weightVolume
+        vw := pv/vol
+        if regimeWait == -1 and high >= vw and close < vw
+            sellersSignal := regime != -1
+            regime := -1
+            regimeWait := 0
+        else if regimeWait == 1 and low <= vw and close > vw
+            buyersSignal := regime != 1
+            regime := 1
+            regimeWait := 0
+        below := close < vw ? below+1 : 0
+        above := close > vw ? above+1 : 0
+        if below == 3
+            regimeWait := -1
+        else if above == 3
+            regimeWait := 1
+        if (regimeWait == -1 and close > vw) or (regimeWait == 1 and close < vw)
+            regimeWait := 0
+        if m < 600
+            oh := na(oh) ? high : math.max(oh, high)
+            ol := na(ol) ? low : math.min(ol, low)
+            count += 1
+        else if m == 955
+            sessionExit := tradeSide != 0
+            tradeSide := 0
+            pending := false
+            d := 0
+        else if tradeSide == 0 and count == 6 and oh > ol
+            if rearm
+                if close >= ol and close <= oh
+                    rearm := false
+            else
+                if d == 0
+                    bool up = close[1] <= oh and high > oh
+                    bool down = close[1] >= ol and low < ol
+                    if up != down
+                        d := up ? 1 : -1
+                        extreme := up ? high : low
+                if d != 0
+                    extreme := d == 1 ? math.max(extreme, high) : math.min(extreme, low)
+                    if d*(close-vw) < 0 and not pending
+                        d := 0
+                        rearm := true
+                    else
+                        bool extended = d == 1 ? extreme >= oh+(oh-ol) : extreme <= ol-(oh-ol)
+                        if extended and not na(atr)
+                            longQualified := not pending and d == 1
+                            shortQualified := not pending and d == -1
+                            pending := true
+                            limit := vw
+                            orderAtr := atr
+                            orderExtreme := extreme
+bool visible = active and sessionValid and sessionKey == dateKey
+bool showTrade = visible and (tradeSide != 0 or longTouch or shortTouch or stopSignal or targetSignal or sessionExit)
+plot(visible and m != 570 ? vw : na, "VWAP - orange session fair price", color=vwapColor, linewidth=3, style=plot.style_linebr, display=display.pane+display.price_scale+display.data_window)
+plot(visible and showRange and count == 6 ? oh : na, "Opening range high", color=color.new(color.silver, 55), style=plot.style_linebr, display=display.pane+display.data_window)
+plot(visible and showRange and count == 6 ? ol : na, "Opening range low", color=color.new(color.silver, 55), style=plot.style_linebr, display=display.pane+display.data_window)
+// The working touch level is retained in the Data Window; no duplicate VWAP dots.
+plot(visible and pending ? limit : na, "Working touch level (last completed VWAP)", display=display.data_window)
+plot(showRisk and showTrade ? entry : na, "Reference entry", color=color.aqua, style=plot.style_linebr, display=display.pane+display.data_window)
+plot(showRisk and showTrade ? stop : na, "Fixed ATR stop", color=color.red, style=plot.style_linebr, display=display.pane+display.data_window)
+plot(showRisk and showTrade ? target : na, "ATR buffered target", color=color.lime, style=plot.style_linebr, display=display.pane+display.data_window)
+plotshape(longQualified, "Long qualified - wait for VWAP", shape.labelup, location.belowbar, color=color.new(color.teal, 15), size=size.tiny, text="LONG READY\nWait for VWAP", textcolor=color.white, display=display.pane)
+plotshape(shortQualified, "Short qualified - wait for VWAP", shape.labeldown, location.abovebar, color=color.new(color.maroon, 15), size=size.tiny, text="SHORT READY\nWait for VWAP", textcolor=color.white, display=display.pane)
+plotshape(longTouch, "First long VWAP touch", shape.labelup, location.belowbar, color=color.green, size=size.small, text="LONG\nVWAP TOUCH", textcolor=color.white, display=display.pane)
+plotshape(shortTouch, "First short VWAP touch", shape.labeldown, location.abovebar, color=color.red, size=size.small, text="SHORT\nVWAP TOUCH", textcolor=color.white, display=display.pane)
+plotshape(showExits and stopSignal, "Stop touched", shape.xcross, location.abovebar, color=color.red, size=size.tiny, text="SL", textcolor=color.red, display=display.pane)
+plotshape(showExits and targetSignal, "Target touched", shape.diamond, location.abovebar, color=color.lime, size=size.tiny, text="TP", textcolor=color.lime, display=display.pane)
+plotshape(showExits and sessionExit, "Session exit", shape.square, location.abovebar, color=color.gray, size=size.tiny, text="EOD", textcolor=color.silver, display=display.pane)
+bgcolor(showBackground and visible ? (regime == 1 ? color.new(color.green, 93) : regime == -1 ? color.new(color.red, 93) : na) : na)
+plot(regime, "Confirmed regime (+1 buyers / -1 sellers)", display=display.data_window)
+plot(pending ? d : 0, "Qualified direction", display=display.data_window)
+
+// Label the lines directly, at the right edge, without stacking price-axis tags.
+var label vwapTag = na
+var label highTag = na
+var label lowTag = na
+var label entryTag = na
+var label stopTag = na
+var label targetTag = na
+var table checklist = table.new(position.top_right, 2, 10, bgcolor=color.new(color.black, 12), border_width=0)
+var table dataWarning = table.new(position.bottom_right, 1, 1, bgcolor=color.new(color.maroon, 15))
+if barstate.islast
+    label.delete(vwapTag)
+    label.delete(highTag)
+    label.delete(lowTag)
+    label.delete(entryTag)
+    label.delete(stopTag)
+    label.delete(targetTag)
+    if visible
+        vwapTag := label.new(bar_index, vw, (useProxyVolume ? "VWAP (PROXY VOL)  " : "VWAP  ") + str.tostring(vw, format.mintick), style=label.style_label_right, color=vwapColor, textcolor=color.black, size=size.normal)
+        if showRange and count == 6
+            highTag := label.new(bar_index-8, oh, "ORH", style=label.style_label_lower_right, color=color.new(color.gray, 25), textcolor=color.white, size=size.small, tooltip="Opening Range High: highest price from 09:30 to 10:00 Eastern")
+            lowTag := label.new(bar_index-8, ol, "ORL", style=label.style_label_upper_right, color=color.new(color.gray, 25), textcolor=color.white, size=size.small, tooltip="Opening Range Low: lowest price from 09:30 to 10:00 Eastern")
+        if showRisk and tradeSide != 0
+            entryTag := label.new(bar_index+3, entry, "ENTRY", style=label.style_label_left, color=color.new(color.aqua, 75), textcolor=color.white, size=size.small)
+            stopTag := label.new(bar_index+3, stop, "STOP", style=label.style_label_left, color=color.new(color.red, 40), textcolor=color.white, size=size.small)
+            targetTag := label.new(bar_index+3, target, "TARGET", style=label.style_label_left, color=color.new(color.green, 40), textcolor=color.white, size=size.small)
+    table.clear(checklist, 0, 0, 1, 9)
+    table.clear(dataWarning, 0, 0, 0, 0)
+    bool missingVolumeNow = active and sessionKey == dateKey and volumeMissing
+    if missingVolumeNow
+        table.cell(dataWarning, 0, 0, "VOLUME UNAVAILABLE - VWAP SIGNALS DISABLED\nChoose a feed with volume, or set an alternate volume symbol.\nA complete NY session of volume is required.", text_color=color.white, text_size=size.small)
+    if showPanel
+        bool hasBreak = visible and (d != 0 or tradeSide != 0)
+        bool qualified = visible and (pending or tradeSide != 0)
+        string sideText = tradeSide == 1 or d == 1 ? "LONG" : tradeSide == -1 or d == -1 ? "SHORT" : ""
+        string actionText = not active ? "OUTSIDE NY SESSION" : missingVolumeNow ? "NO VOLUME - CHECK SETTINGS" : not visible ? "NEED COMPLETE SESSION" : m == 955 ? "SESSION COMPLETE" : count < 6 ? "BUILDING OPENING RANGE" : tradeSide != 0 ? sideText + " REFERENCE ACTIVE" : pending ? "WAIT: FIRST VWAP TOUCH" : rearm ? "WAIT: FRESH SETUP" : d != 0 ? "WAIT: FULL-RANGE EXTENSION" : "WAIT: OPENING-RANGE BREAK"
+        string controlText = not visible ? "--" : close > vw ? "Above VWAP: buyers" : close < vw ? "Below VWAP: sellers" : "At session fair price"
+        string regimeText = not visible ? "--" : regime == 1 ? "Buyers confirmed" : regime == -1 ? "Sellers confirmed" : regimeWait != 0 ? "3 closes; await retest" : "No confirmed change"
+        color actionColor = missingVolumeNow ? color.new(color.red, 45) : qualified ? color.new(color.teal, 45) : color.new(color.gray, 70)
+        table.cell(checklist, 0, 0, "NY VWAP | 5 MIN", text_color=vwapColor, text_size=size.small)
+        table.cell(checklist, 1, 0, "09:30-16:00 EASTERN", text_color=color.silver, text_size=size.small)
+        table.cell(checklist, 0, 1, "LOOK FOR", text_color=color.white, bgcolor=actionColor, text_size=size.small)
+        table.cell(checklist, 1, 1, actionText, text_color=color.white, bgcolor=actionColor, text_size=size.small)
+        table.cell(checklist, 0, 2, "1  Opening-range break", text_color=color.silver, text_size=size.small)
+        table.cell(checklist, 1, 2, hasBreak ? sideText + " BREAK" : "WAIT", text_color=hasBreak ? color.lime : color.silver, text_size=size.small)
+        table.cell(checklist, 0, 3, "2  Extend one full range", text_color=color.silver, text_size=size.small)
+        table.cell(checklist, 1, 3, qualified ? "PASSED" : "WAIT", text_color=qualified ? color.lime : color.silver, text_size=size.small)
+        table.cell(checklist, 0, 4, "3  VWAP held to qualification", text_color=color.silver, text_size=size.small)
+        table.cell(checklist, 1, 4, qualified ? "PASSED" : hasBreak ? "HOLDING" : "WAIT", text_color=hasBreak ? color.lime : color.silver, text_size=size.small)
+        table.cell(checklist, 0, 5, "ENTRY", text_color=color.white, text_size=size.small)
+        table.cell(checklist, 1, 5, "FIRST touch AFTER all 3", text_color=vwapColor, text_size=size.small)
+        table.cell(checklist, 0, 6, "Price vs VWAP", text_color=color.silver, text_size=size.small)
+        table.cell(checklist, 1, 6, controlText, text_color=color.white, text_size=size.small)
+        table.cell(checklist, 0, 7, "Regime confirmation", text_color=color.silver, text_size=size.small)
+        table.cell(checklist, 1, 7, regimeText, text_color=color.white, text_size=size.small)
+        table.cell(checklist, 0, 8, "Volume weights", text_color=color.silver, text_size=size.small)
+        table.cell(checklist, 1, 8, useProxyVolume ? "PROXY: " + volumeSymbol : "Chart symbol", text_color=useProxyVolume ? color.orange : color.white, text_size=size.small)
+        table.cell(checklist, 0, 9, "Signals", text_color=color.gray, text_size=size.tiny)
+        table.cell(checklist, 1, 9, "Confirmed at candle close", text_color=color.gray, text_size=size.tiny)
+alertcondition(longQualified, "Long setup qualified", "NY VWAP ORB: long checklist qualified on {{ticker}}; await first subsequent VWAP touch.")
+alertcondition(shortQualified, "Short setup qualified", "NY VWAP ORB: short checklist qualified on {{ticker}}; await first subsequent VWAP touch.")
+alertcondition(longTouch, "Long first VWAP touch", "NY VWAP ORB: first qualified long VWAP touch on {{ticker}}.")
+alertcondition(shortTouch, "Short first VWAP touch", "NY VWAP ORB: first qualified short VWAP touch on {{ticker}}.")
+alertcondition(stopSignal, "ATR stop touched", "NY VWAP ORB: reference ATR stop touched on {{ticker}}.")
+alertcondition(targetSignal, "Target touched", "NY VWAP ORB: reference target touched on {{ticker}}.")
+alertcondition(sessionExit, "Session exit", "NY VWAP ORB: 16:00 Eastern reference exit on {{ticker}}.")
+alertcondition(buyersSignal, "Buyers regime confirmed", "NY VWAP ORB: three closes and later VWAP retest confirm buyers on {{ticker}}.")
+alertcondition(sellersSignal, "Sellers regime confirmed", "NY VWAP ORB: three closes and later VWAP retest confirm sellers on {{ticker}}.")

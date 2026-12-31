@@ -1,0 +1,55 @@
+# Parity case for mt5/native/Scripts/Scalp_regular_ma_Native.mq5 (spec: Development/planning/specs/three-language-parity_spec.md)
+# STATUS: BLOCKED, no real cached 1m bars exist in the workspace (2026-10-23 search: TradingView cache is daily,
+# fx_live is M15, fx_data_audit ticks cover 15 minutes). `fixtures` stays empty so the runner skips this case;
+# when a real 1m CSV (time,open,high,low,close,volume, UTC) is saved as mt5/native/fixtures/eurusd_1m.csv, run the
+# reference commands below and move the pending_fixtures entries into fixtures. Never use the synthetic generator.
+name: scalp_regular_ma
+script: mt5/native/Scripts/Scalp_regular_ma_Native.mq5
+compile_group: algo_scalping
+python_source: scalping_system/src/scalping/strategies/regular_ma/strategy.py
+python_version: "1.0.0"         # package instrument-adaptive-scalping (pyproject.toml)
+config: scalping_system/src/scalping/strategies/regular_ma/config.yaml
+config_version: "1.0"
+inputs: {}                      # script defaults = config defaults (mode adaptive) + DEMO_FX instrument values; InpMode MODE_FIXTURE
+fixtures: []
+pending_fixtures:
+  - in: mt5/native/fixtures/eurusd_1m.csv
+    script_in: eurusd_1m.csv
+    script_out: scalp_regular_ma__eurusd_1m.mt5.csv
+    reference: mt5/native/parity/ref/scalp_regular_ma__eurusd_1m.csv
+    reference_command: >-
+      ../institutional_trading_system/.venv/Scripts/python.exe mt5/native/parity/scalping_reference.py --strategy regular_ma
+      --fixture mt5/native/fixtures/eurusd_1m.csv --out mt5/native/parity/ref/scalp_regular_ma__eurusd_1m.csv
+  - in: mt5/native/fixtures/eurusd_1m.csv
+    script_in: eurusd_1m.csv
+    script_out: scalp_regular_ma_legacy_static__eurusd_1m.mt5.csv
+    inputs: {InpDistanceMode: 0}
+    reference: mt5/native/parity/ref/scalp_regular_ma_legacy_static__eurusd_1m.csv
+    reference_command: >-
+      ../institutional_trading_system/.venv/Scripts/python.exe mt5/native/parity/scalping_reference.py --strategy regular_ma --mode legacy_static
+      --fixture mt5/native/fixtures/eurusd_1m.csv --out mt5/native/parity/ref/scalp_regular_ma_legacy_static__eurusd_1m.csv
+  - in: mt5/native/fixtures/eurusd_1m.csv
+    script_in: eurusd_1m.csv
+    script_out: scalp_regular_ma_fixed_atr__eurusd_1m.mt5.csv
+    inputs: {InpDistanceMode: 1}
+    reference: mt5/native/parity/ref/scalp_regular_ma_fixed_atr__eurusd_1m.csv
+    reference_command: >-
+      ../institutional_trading_system/.venv/Scripts/python.exe mt5/native/parity/scalping_reference.py --strategy regular_ma --mode fixed_atr
+      --fixture mt5/native/fixtures/eurusd_1m.csv --out mt5/native/parity/ref/scalp_regular_ma_fixed_atr__eurusd_1m.csv
+key: time
+columns_numeric: [ema9, ema15, ema30, ema65, ema200, atr, rsi, stoch, vwap, er, slope, baseline, volatility_ratio, effective_atr, confirmations, hold_timeout, dist_approach_min, dist_approach_max, dist_stop, dist_target1, dist_target2, cand_side, cand_entry, cand_structure, cand_stop, confirmation_count, signal_side, signal_entry, signal_stop, target1, target2]
+columns_exact: [direction, status, phase, reasons, regime, setup_time, cand_expiry, cand_level_name]
+tolerance:
+  abs: 1.0e-6
+  rel: 1.0e-6                   # a number passes if within abs OR rel; both empty also passes
+warmup_bars: 0                  # deterministic from the first bar: every column is compared on every row
+notes: >-
+  Reference = scalping_reference.py, which drives the unmodified package (load_bars, closed_resample,
+  compute_features_input, build_profile, compute_behavior_features, update_regime, resolve_policy,
+  Strategy.evaluate) without the simulator, sizing or eligibility. Defaults on both sides: session window
+  00:00-24:00 UTC per date with bars, tick 0.00001, spread 0.00001, slippage 0.1 ticks, fee 0, volume_kind tick.
+  With a 24h window real FX data rarely has complete sessions (any missing minute), so the adaptive profile may
+  never be ready; a liquid-hours window (InpSessionStartMin/EndMin plus --session-start-min/--session-end-min) gives
+  complete sessions. Adaptive needs 20 prior complete sessions. A plain-Python transliteration of the MQL5 loops
+  reproduced the reference text-identically on 107 scratch runs (synthetic engineering bars only, all three modes,
+  FX/stock/future tick sizes, gaps, wide spreads, shorts disabled, config overrides); the MQL5 binary has not run.
