@@ -29,3 +29,20 @@ accounts:
     currency: USD
     instruments: [GC, ES, CL]
     value_per_point: {GC: 100, ES: 50, CL: 1000}   # account currency per 1.0 price move per contract
+
+  # Risk caps are keyed by these ids, never by login. Fill login only in accounts.yaml.
+  - id: trade_prime
+    label: Trade Prime
+    platform: mt5
+    login: null
+    allow_algo: false
+    currency: USD
+    risk_profile: trade_prime
+
+  - id: fundingpips
+    label: FundingPips
+    platform: mt5
+    login: null
+    allow_algo: false
+    currency: USD
+    risk_profile: fundingpips

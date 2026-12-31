@@ -57,16 +57,19 @@ import yaml
 import broker_v11_algo as bv
 import news as newsmod
 import scanner as sc
+import risk_limits as risklim
 from risk_journal import RiskJournal, capture_ticket
 
 GATE_VERSION = "0.3.0"
 MAGIC = 5110001                 # marks every order this gate sends
 CONFIRM_WORD = "CONFIRM"
 OVERRIDE_WORD = "OVERRIDE"
-RULES = bv.StrategyConfig()     # v1.0 geometry and risk ceilings, never edited here
-# [OWNER gate-0.3.0, 2026-11-16] Owner risk caps used for sizing and the algo ceiling: 0.5 % per idea, 1.5 % total
-# open risk (journal review 2026-11-12). The v1.0 geometry above is unchanged; research keeps its own 2 % / 5 %.
-OWNER_RISK = replace(RULES, idea_risk_pct=Decimal("0.005"), portfolio_risk_pct=Decimal("0.015"))
+RULES = bv.StrategyConfig()     # geometry; per-trade risk default is the owner 0.5%
+# Owner risk: 0.5% per idea by default (adjustable in scanner_config.yaml risk.idea_risk_pct),
+# 5% overall drawdown. Day-loss halt scales with the configured per-trade risk.
+RISK_LIMITS = risklim.load_risk_limits()
+OWNER_RISK = replace(RULES, idea_risk_pct=RISK_LIMITS.idea_risk_pct,
+                     portfolio_risk_pct=RISK_LIMITS.overall_drawdown_pct)
 MIN_COUNTED = 3                 # [OWNER gate-0.3.0] any 3+ of C1-C6, named by the owner before every ticket
 LOG = logging.getLogger("trade_gate")
 BASE = Path(__file__).resolve().parent
@@ -706,7 +709,31 @@ class Gate:
             t.capital, t.allowed = K, Decimal(0)
         elif K:
             t.capital = K
-            t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), OWNER_RISK)
+            limits = risklim.load_risk_limits(self.cfg)
+            snap = {}
+            if sess and hasattr(sess, "risk_snapshot"):
+                snap = sess.risk_snapshot() or {}
+            block = risklim.new_trade_block_reason(
+                symbol=row["symbol"],
+                new_risk=Decimal(0),
+                capital=K,
+                equity=Decimal(str(snap.get("equity", K))),
+                peak_equity=Decimal(str(snap.get("peak_equity", K))),
+                realized_loss_today=Decimal(str(snap.get("realized_loss_today", 0))),
+                account_key=risklim.account_key_of(acct),
+                open_risk_by_symbol=snap.get("open_risk_by_symbol") or {},
+                limits=limits,
+            )
+            if block:
+                say(f"  ! {block}")
+                return self.finish(t, "blocked", block)
+            owner = replace(OWNER_RISK, idea_risk_pct=limits.idea_risk_pct,
+                            portfolio_risk_pct=limits.overall_drawdown_pct)
+            t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), owner)
+            if risklim.bucket_name(row["symbol"], limits):
+                room = limits.trade_risk_amount(K) - risklim.bucket_open_risk(
+                    row["symbol"], snap.get("open_risk_by_symbol") or {}, limits)
+                t.allowed = min(t.allowed, max(Decimal(0), room))
         cost = cost_per_lot(acct, spec, tick)
         if not t.entries:
             # No impulse: v1.0 defines no ladder, stop or targets, so start from a market entry and the

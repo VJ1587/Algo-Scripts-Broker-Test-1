@@ -213,7 +213,8 @@ def scan_confidence_for(h1, out, symbol, session):
             return {"text": "conf n/a (no signal)", "display_only": True}
         if session != "utc":
             return {"text": "conf n/a (model trained on the UTC grid)", "display_only": True}
-        shared = str(Path(__file__).resolve().parents[6] / "shared")
+        _here = Path(__file__).resolve()
+        shared = str((_here.parents[6] if len(_here.parents) > 6 else _here.parent) / "shared")
         if shared not in sys.path:
             sys.path.append(shared)
         from trade_filter import api as tf_api, bars as tf_bars   # noqa: E402
@@ -238,7 +239,8 @@ def scan_confidence_for(h1, out, symbol, session):
 def main(argv=None):
     import sys as _motion_sys
     from pathlib import Path as _MotionPath
-    _motion_dir = str(_MotionPath(__file__).resolve().parents[6] / "shared")
+    _here = _MotionPath(__file__).resolve()
+    _motion_dir = str((_here.parents[6] if len(_here.parents) > 6 else _here.parent) / "shared")
     if _motion_dir not in _motion_sys.path:
         _motion_sys.path.append(_motion_dir)
     try:

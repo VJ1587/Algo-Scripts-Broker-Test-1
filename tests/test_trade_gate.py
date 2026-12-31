@@ -226,7 +226,7 @@ def test_no_impulse_starts_market_at_live_price_and_owner_sets_stop(tmp_path):
     last = log.iloc[-1]
     assert last["decision"] == "approved (manual)" and last["route"] == "M"
     assert str(last["entries"]) == "1.1351"                      # long at the live ask
-    assert float(last["risk"]) <= 2000.0 + 0.01                   # sized inside 2 % of 100,000
+    assert float(last["risk"]) <= 500.0 + 0.01                    # sized inside 0.5 % of 100,000
 
 
 def test_zero_balance_gives_no_budget_note(tmp_path):
@@ -262,11 +262,11 @@ def test_red_news_for_other_currency_does_not_block(tmp_path):
 
 
 # --------------------------------------------------------------- gate-0.3.0 owner rules
-def test_owner_risk_caps_are_half_and_one_and_a_half_percent():
-    assert tg.OWNER_RISK.idea_risk_pct == Decimal("0.005") and tg.OWNER_RISK.portfolio_risk_pct == Decimal("0.015")
-    assert tg.RULES.idea_risk_pct == Decimal("0.02")           # v1.0 research geometry untouched
+def test_owner_risk_caps_are_half_percent_and_five_percent_overall():
+    assert tg.OWNER_RISK.idea_risk_pct == Decimal("0.005") and tg.OWNER_RISK.portfolio_risk_pct == Decimal("0.05")
+    assert tg.RULES.idea_risk_pct == Decimal("0.005")
     assert bv_allowed(Decimal("100000"), Decimal("0")) == Decimal("500")
-    assert bv_allowed(Decimal("100000"), Decimal("1200")) == Decimal("300")   # 1.5% total open risk
+    assert bv_allowed(Decimal("100000"), Decimal("4800")) == Decimal("200")   # 5% overall open-risk room
 
 
 def bv_allowed(K, used):
