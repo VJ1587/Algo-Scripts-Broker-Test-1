@@ -316,11 +316,12 @@ def fmt_levels(xs) -> str:
 class Mt5Session:
     """One MT5 terminal per account. Verifies the terminal is logged in to the configured login."""
 
-    def __init__(self, acct: Account):
+    def __init__(self, acct: Account, cfg: Optional[dict] = None):
         self.acct = acct
         rule = "unconfirmed"
         try:
-            rule = str(sc.load_config(BASE / "scanner_config.yaml").get("risk", {}).get("server_dst_rule", "unconfirmed"))
+            source = cfg if cfg is not None else sc.load_config(BASE / "scanner_config.yaml")
+            rule = str(source.get("risk", {}).get("server_dst_rule", "unconfirmed"))
         except Exception:  # noqa: BLE001
             rule = "unconfirmed"
         self.dst_rule = rule
@@ -422,10 +423,7 @@ class Mt5Session:
                         server_now = pd.to_datetime(int(tick.time), unit="s")
         except Exception:  # noqa: BLE001
             server_now = None
-        try:
-            dst_rule = str(sc.load_config(Path(__file__).resolve().parent / "scanner_config.yaml").get("risk", {}).get("server_dst_rule", "unconfirmed"))
-        except Exception:  # noqa: BLE001
-            dst_rule = "unconfirmed"
+        dst_rule = self.dst_rule
         # Unconfirmed mismatch weeks stay on the later 18:00 NY boundary, whatever the tick says.
         day_server = None if risklim.unconfirmed_mismatch(dst_rule, now) else server_now
         day = str(risklim.server_day_id(now, dst_rule=dst_rule, server_now=day_server))
@@ -447,17 +445,7 @@ class Mt5Session:
             ts = pd.Timestamp(d["time"])
             if ts.tzinfo is None:
                 ts = ts.tz_localize("UTC")
-            if d.get("server_time") and risklim.unconfirmed_mismatch(dst_rule, now):
-                deal_today = False
-                deal_day = None
-                for setting, rule in (("ny_close", "ny_plus_7"), (2, "eu")):
-                    converted = sc.mt5_to_utc([int(d["server_time"])], setting)[0]
-                    this_day = str(risklim.server_day_id(converted, dst_rule=rule))
-                    deal_day = deal_day or this_day
-                    if this_day == str(risklim.server_day_id(now, dst_rule=rule)):
-                        deal_today = True
-                        deal_day = this_day
-            elif server_offset is not None:
+            if server_offset is not None:
                 deal_day = str((ts.tz_convert("UTC").tz_localize(None) + server_offset).date())
                 deal_today = deal_day == day
             else:
@@ -469,12 +457,8 @@ class Mt5Session:
                 since.append(d)
                 if int(d.get("entry", 0)) == 1:
                     realized += max(Decimal(0), -bv.D(d.get("profit", 0)))
-            close_ts = ts
-            if d.get("server_time") and risklim.unconfirmed_mismatch(dst_rule, now):
-                converted = [sc.mt5_to_utc([int(d["server_time"])], setting)[0] for setting in ("ny_close", 2)]
-                close_ts = min(converted)
-            if int(d.get("entry", 0)) == 1 and (last_close is None or close_ts > last_close):
-                last_close = close_ts
+            if int(d.get("entry", 0)) == 1 and (last_close is None or ts > last_close):
+                last_close = ts
         day_start_balance = risklim.day_start_balance_from_history(balance, since)
         carried_stop = Decimal(0)
         carried_closed_loss = Decimal(0)
@@ -484,12 +468,6 @@ class Mt5Session:
             raw = int(raw_time or 0)
             if not raw:
                 return True
-            if risklim.unconfirmed_mismatch(dst_rule, now):
-                for setting, rule in (("ny_close", "ny_plus_7"), (2, "eu")):
-                    converted = sc.mt5_to_utc([raw], setting)[0]
-                    if str(risklim.server_day_id(converted, dst_rule=rule)) != str(risklim.server_day_id(now, dst_rule=rule)):
-                        return True
-                return False
             if server_now is not None:
                 return str(pd.to_datetime(raw, unit="s").date()) != day
             opened = pd.Timestamp(raw, unit="s", tz="UTC")
@@ -785,7 +763,7 @@ class Gate:
         if acct.id not in self.sessions:
             for s in self.sessions.values():   # one terminal attached at a time
                 s.close()
-            s = self.session_factory(acct)
+            s = Mt5Session(acct, self.cfg) if self.session_factory is Mt5Session else self.session_factory(acct)
             if not s.open():
                 self.p.say(f"  ! {acct.label}: MT5 not available ({s.error})")
             self.sessions = {acct.id: s}
@@ -935,14 +913,14 @@ class Gate:
             t.notes.append(f"{acct.label} balance/equity is {K}: no risk budget, so lots cannot be sized; "
                            "fund the account or enter lots yourself")
             t.capital, t.allowed = K, Decimal(0)
+        dst_rule = str((self.cfg.get("risk") or {}).get("server_dst_rule", "unconfirmed"))
+        if risklim.unconfirmed_mismatch(dst_rule, self.now()):
+            why = "set server_dst_rule (eu or ny_plus_7) before trading this week"
+            say(f"  ! {why}")
+            return self.finish(t, "blocked", why)
         elif K:
             t.capital = K
             limits = risklim.load_risk_limits(self.cfg)
-            dst_rule = str((self.cfg.get("risk") or {}).get("server_dst_rule", "unconfirmed"))
-            if risklim.unconfirmed_mismatch(dst_rule, self.now()):
-                why = "set server_dst_rule (eu or ny_plus_7) before trading this week"
-                say(f"  ! {why}")
-                return self.finish(t, "blocked", why)
             if not sess:
                 try:
                     snap = self.typed_snapshot(acct, K)
@@ -1109,6 +1087,11 @@ class Gate:
                 say(f"  ! {e}")
         if t.risk is not None:
             limits = risklim.load_risk_limits(self.cfg)
+            dst_rule = str((self.cfg.get("risk") or {}).get("server_dst_rule", "unconfirmed"))
+            if risklim.unconfirmed_mismatch(dst_rule, self.now()):
+                why = "set server_dst_rule (eu or ny_plus_7) before trading this week"
+                say(f"  ! {why}")
+                return self.finish(t, "blocked", why)
             try:
                 if sess and hasattr(sess, "risk_snapshot"):
                     snap = sess.risk_snapshot()
@@ -1197,8 +1180,18 @@ class Gate:
         n_orders = sum(len(split_for_targets(q, spec.vol_step, spec.vol_min)) for q in t.lots) if t.mode == "algo" else 0
         act = (f"send {n_orders} order(s) to {acct.label} ({sess.mode})" if t.mode == "algo"
                else "record this as approved; you place it yourself")
+        dst_rule = str((self.cfg.get("risk") or {}).get("server_dst_rule", "unconfirmed"))
+        if risklim.unconfirmed_mismatch(dst_rule, self.now()):
+            why = "set server_dst_rule (eu or ny_plus_7) before trading this week"
+            say(f"  ! {why}")
+            return self.finish(t, "blocked", why)
         if self.p.ask(f"Type {CONFIRM_WORD} to {act}. Anything else cancels") != CONFIRM_WORD:
             return self.finish(t, "cancelled", "not confirmed")
+        dst_rule = str((self.cfg.get("risk") or {}).get("server_dst_rule", "unconfirmed"))
+        if risklim.unconfirmed_mismatch(dst_rule, self.now()):
+            why = "set server_dst_rule (eu or ny_plus_7) before trading this week"
+            say(f"  ! {why}")
+            return self.finish(t, "blocked", why)
         try:
             capture_ticket(RiskJournal(self.base / "logs" / "original_risk.sqlite"), t, spec, self.now())
         except (ValueError, OSError, ArithmeticError, sqlite3.Error) as exc:

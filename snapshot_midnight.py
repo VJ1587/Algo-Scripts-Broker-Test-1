@@ -63,7 +63,7 @@ def main() -> int:
         for acct in accounts:
             if acct.platform != "mt5":
                 continue
-            sess = tg.Mt5Session(acct)
+            sess = tg.Mt5Session(acct, cfg)
             if not sess.open():
                 print(f"{acct.id}: terminal disconnected: {sess.error}")
                 return 1
@@ -79,7 +79,7 @@ def main() -> int:
     for acct in accounts:
         if acct.platform != "mt5":
             continue
-        sess = tg.Mt5Session(acct)
+        sess = tg.Mt5Session(acct, cfg)
         if not sess.open():
             print(f"{acct.id}: terminal disconnected: {sess.error}")
             failed = True
