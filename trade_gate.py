@@ -938,6 +938,11 @@ class Gate:
         elif K:
             t.capital = K
             limits = risklim.load_risk_limits(self.cfg)
+            dst_rule = str((self.cfg.get("risk") or {}).get("server_dst_rule", "unconfirmed"))
+            if risklim.unconfirmed_mismatch(dst_rule, self.now()):
+                why = "set server_dst_rule (eu or ny_plus_7) before trading this week"
+                say(f"  ! {why}")
+                return self.finish(t, "blocked", why)
             if not sess:
                 try:
                     snap = self.typed_snapshot(acct, K)
