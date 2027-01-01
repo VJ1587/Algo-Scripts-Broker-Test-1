@@ -55,13 +55,27 @@ def main() -> int:
     wrote = 0
     failed = False
     not_midnight = False
-    if risklim.unconfirmed_mismatch(rule, now):
-        print("unconfirmed mismatch week: midnight snapshot not saved; type midnight equity or the firm floor")
-        return 0
     forexcom_needed = any(a.id == "forexcom" or a.risk_profile == "forexcom" for a in accounts)
     if forexcom_needed and (not os.environ.get("FOREXCOM_LOGIN", "").strip() or not os.environ.get("FOREXCOM_SERVER", "").strip()):
         print("FOREXCOM_LOGIN and FOREXCOM_SERVER are required")
         return 1
+    if risklim.unconfirmed_mismatch(rule, now):
+        for acct in accounts:
+            if acct.platform != "mt5":
+                continue
+            sess = tg.Mt5Session(acct)
+            if not sess.open():
+                print(f"{acct.id}: terminal disconnected: {sess.error}")
+                return 1
+            try:
+                terminal = sess.mt5.terminal_info()
+                if terminal is None or not bool(getattr(terminal, "connected", False)):
+                    print(f"{acct.id}: terminal is not connected")
+                    return 1
+            finally:
+                sess.close()
+        print("unconfirmed mismatch week: midnight snapshot not saved; type midnight equity or the firm floor")
+        return 0
     for acct in accounts:
         if acct.platform != "mt5":
             continue

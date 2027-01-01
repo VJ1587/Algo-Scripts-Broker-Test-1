@@ -383,6 +383,21 @@ def day_start_equity_from_fallback(day_start_balance, midnight_open_profit=None,
     return D(day_start_balance) + D(carried_stop_risk)
 
 
+def clocks_for_rule(dst_rule: str, now) -> tuple:
+    """Clocks to consult. Unconfirmed mismatch weeks use both NY+7 and EU."""
+    if unconfirmed_mismatch(dst_rule, now):
+        return ("ny_plus_7", "eu")
+    return (dst_rule or "ny_plus_7",)
+
+
+def deal_counts_as_today(ts, now, dst_rule: str) -> bool:
+    """True if the deal falls on today's server day under any clock required by the rule."""
+    for rule in clocks_for_rule(dst_rule, now):
+        if str(server_day_id(ts, dst_rule=rule)) == str(server_day_id(now, dst_rule=rule)):
+            return True
+    return False
+
+
 def day_start_balance_from_history(balance, deals_since_midnight) -> Decimal:
     """Current balance minus net deal results since server midnight."""
     net = Decimal(0)

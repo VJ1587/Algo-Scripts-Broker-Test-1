@@ -447,32 +447,56 @@ class Mt5Session:
             ts = pd.Timestamp(d["time"])
             if ts.tzinfo is None:
                 ts = ts.tz_localize("UTC")
-            if server_offset is not None:
+            if d.get("server_time") and risklim.unconfirmed_mismatch(dst_rule, now):
+                deal_today = False
+                deal_day = None
+                for setting, rule in (("ny_close", "ny_plus_7"), (2, "eu")):
+                    converted = sc.mt5_to_utc([int(d["server_time"])], setting)[0]
+                    this_day = str(risklim.server_day_id(converted, dst_rule=rule))
+                    deal_day = deal_day or this_day
+                    if this_day == str(risklim.server_day_id(now, dst_rule=rule)):
+                        deal_today = True
+                        deal_day = this_day
+            elif server_offset is not None:
                 deal_day = str((ts.tz_convert("UTC").tz_localize(None) + server_offset).date())
+                deal_today = deal_day == day
             else:
                 deal_day = str(risklim.server_day_id(ts, dst_rule=dst_rule, server_now=None))
+                deal_today = deal_day == day
             if int(d.get("entry", 0)) == 0:
-                opened_day[d.get("position_id")] = deal_day
-            if deal_day == day:
+                opened_day[d.get("position_id")] = deal_today
+            if deal_today:
                 since.append(d)
                 if int(d.get("entry", 0)) == 1:
                     realized += max(Decimal(0), -bv.D(d.get("profit", 0)))
-            if int(d.get("entry", 0)) == 1 and (last_close is None or ts > last_close):
-                last_close = ts
+            close_ts = ts
+            if d.get("server_time") and risklim.unconfirmed_mismatch(dst_rule, now):
+                converted = [sc.mt5_to_utc([int(d["server_time"])], setting)[0] for setting in ("ny_close", 2)]
+                close_ts = min(converted)
+            if int(d.get("entry", 0)) == 1 and (last_close is None or close_ts > last_close):
+                last_close = close_ts
         day_start_balance = risklim.day_start_balance_from_history(balance, since)
         carried_stop = Decimal(0)
         carried_closed_loss = Decimal(0)
         carried = False
 
-        def _position_day(raw_time) -> str:
+        def _position_carried(raw_time) -> bool:
             raw = int(raw_time or 0)
-            if server_now is not None and raw:
-                return str(pd.to_datetime(raw, unit="s").date())
+            if not raw:
+                return True
+            if risklim.unconfirmed_mismatch(dst_rule, now):
+                for setting, rule in (("ny_close", "ny_plus_7"), (2, "eu")):
+                    converted = sc.mt5_to_utc([raw], setting)[0]
+                    if str(risklim.server_day_id(converted, dst_rule=rule)) != str(risklim.server_day_id(now, dst_rule=rule)):
+                        return True
+                return False
+            if server_now is not None:
+                return str(pd.to_datetime(raw, unit="s").date()) != day
             opened = pd.Timestamp(raw, unit="s", tz="UTC")
-            return str(risklim.server_day_id(opened, dst_rule=dst_rule))
+            return str(risklim.server_day_id(opened, dst_rule=dst_rule)) != day
 
         for p in list(self.mt5.positions_get() or []):
-            if _position_day(getattr(p, "time", 0)) != day:
+            if _position_carried(getattr(p, "time", 0)):
                 carried = True
                 info = self.mt5.symbol_info(p.symbol)
                 if info is None or not getattr(p, "sl", 0):
@@ -481,7 +505,7 @@ class Mt5Session:
                 vol = getattr(p, "volume", None) or getattr(p, "volume_current", 0.0)
                 carried_stop += abs(bv.D(getattr(p, "price_open", 0.0)) - bv.D(p.sl)) * v * bv.D(vol)
         for d in since:
-            if int(d.get("entry", 0)) == 1 and opened_day.get(d.get("position_id")) != day:
+            if int(d.get("entry", 0)) == 1 and not opened_day.get(d.get("position_id"), False):
                 carried = True
                 net = bv.D(d.get("profit", 0)) + bv.D(d.get("commission", 0)) + bv.D(d.get("swap", 0)) + bv.D(d.get("fee", 0))
                 carried_closed_loss += max(Decimal(0), -net)

@@ -543,7 +543,7 @@ class Mt5Client:
         # history_deals_get reads the arguments as server time; pad both ends so the window is never short
         now = datetime.now()
         ds = self.mt5.history_deals_get(now - timedelta(days=days + 1), now + timedelta(days=2)) or []
-        return [{"ticket": d.ticket, "position_id": d.position_id, "time": self.ts(d.time), "type": d.type,
+        return [{"ticket": d.ticket, "position_id": d.position_id, "time": self.ts(d.time), "server_time": int(d.time), "type": d.type,
                  "entry": d.entry, "symbol": self.scanner_symbol(d.symbol), "mt5_symbol": d.symbol, "volume": d.volume,
                  "price": d.price, "profit": d.profit, "commission": d.commission, "swap": d.swap,
                  "fee": getattr(d, "fee", 0.0), "comment": d.comment} for d in ds]
