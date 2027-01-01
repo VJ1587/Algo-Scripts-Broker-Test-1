@@ -14,6 +14,12 @@ import scanner as sc  # noqa: E402
 import trade_gate as tg  # noqa: E402
 
 CFG = sc.load_config(ROOT / "scanner_config.yaml")
+CFG = json.loads(json.dumps(CFG))
+CFG["risk"]["accounts"].update({
+    "d": {"account_size": 100000, "account_size_confirmed": True},
+    "l": {"account_size": 100000, "account_size_confirmed": True},
+    "f": {"account_size": 200000, "account_size_confirmed": True},
+})
 UNIVERSE = {i.symbol: i for i in sc.build_universe(CFG)}
 NO_NEWS = tg.newsmod.parse_events([], pd.Timestamp("2026-10-06", tz="UTC"))
 SETTINGS = {"allow_live_algo": False, "max_scan_age_hours": 1e9, "ladder_expiry_hours": 24, "max_quote_age_seconds": 30}

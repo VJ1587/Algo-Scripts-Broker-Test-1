@@ -17,6 +17,8 @@ import scanner as sc  # noqa: E402
 import trade_gate as tg  # noqa: E402
 
 CFG = sc.load_config(ROOT / "scanner_config.yaml")
+CFG = json.loads(json.dumps(CFG))
+CFG["risk"]["accounts"]["f"] = {"account_size": 200000, "account_size_confirmed": True}
 SETTINGS = {"allow_live_algo": False, "max_scan_age_hours": 1e9, "ladder_expiry_hours": 24, "max_quote_age_seconds": 30}
 
 
@@ -87,13 +89,11 @@ def run_fp(tmp_path, snap, answers, phase=None, cfg=None):
     return log.iloc[-1]["decision"], said
 
 
-def test_carried_position_uses_stop_risk_fallback_not_a_block():
-    equity = rl.day_start_equity_from_fallback(Decimal("10000"), None, Decimal("40"))
-    assert equity == Decimal("10040")
-    known = rl.day_start_equity_from_fallback(Decimal("10000"), Decimal("-15"), Decimal("40"))
-    assert known == Decimal("9985")
+def test_carried_position_without_midnight_snapshot_is_not_estimated():
     src = (ROOT / "trade_gate.py").read_text(encoding="utf-8")
-    assert "day-start equity cannot be established" not in src
+    assert "day_start_equity_from_fallback" not in src
+    assert "MidnightEquityRequired" in src
+    assert '"midnight_snapshot": midnight_snapshot' in src
 
 
 def test_master_no_hold_survives_the_post_edit_recheck(tmp_path):

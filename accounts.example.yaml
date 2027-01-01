@@ -42,10 +42,11 @@ accounts:
   - id: forexcom
     label: FOREX.com MT5
     platform: mt5
-    login: null
+    login: null                        # read from FOREXCOM_LOGIN only
+    server: ""                         # read from FOREXCOM_SERVER only
     allow_algo: false
     currency: USD
-    risk_profile: forexcom             # server Forex.com-Live 536; limits keyed by forexcom, never by login
+    risk_profile: forexcom             # limits keyed by forexcom, never by login
 
   - id: fundingpips
     label: FundingPips

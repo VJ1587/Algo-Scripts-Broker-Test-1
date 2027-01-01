@@ -483,6 +483,19 @@ To start the daemon at login, create a Windows Task Scheduler task "At log on" t
 the virtual environment's `pythonw.exe` (here `Development\.venv\Scripts\pythonw.exe`) with the argument
 `scanner.py --daemon` and this folder as the start-in folder.
 
+## Midnight risk snapshot
+
+The trade gate needs balance and equity from the MT5 server reset. `snapshot_midnight.py` writes that snapshot to `logs/risk_day_state.json`.
+
+On Windows, open Task Scheduler and create a task:
+
+1. Trigger: Daily. Set the start time to the broker server midnight in local time. For a New York+7 server that is 17:00 America/New_York, which is 00:00 on the server clock.
+2. Action: Start a program. Program: the virtual environment `python.exe`. Arguments: `snapshot_midnight.py`. Start in: this repository folder.
+3. Conditions: wake the computer if needed, and leave the MT5 terminal open and logged in.
+4. If the server follows EU daylight saving, confirm `risk.server_dst_rule` before relying on the clock. Until then the gate treats a missing snapshot plus a carried position as a prompt, and blocks if midnight equity is not typed.
+
+FOREX.com login and server are read only from `FOREXCOM_LOGIN` and `FOREXCOM_SERVER`. Do not put those values in `accounts.yaml` or `scanner_config.yaml`.
+
 ## MetaTrader 5 (cfg-0.5.0, read only)
 
 Open and log in to the MT5 terminal before a run; the scanner attaches to it (`mt5.enabled` in the

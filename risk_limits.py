@@ -82,9 +82,21 @@ class RiskLimits:
 
     def day_halt_for(self, account_key: str = "") -> tuple:
         spec = self._spec(account_key)
+        if self._confirmed_proposed(account_key) and "proposed_day_halt_enabled" in spec:
+            enabled = bool(spec["proposed_day_halt_enabled"])
+            ideas = D(spec.get("proposed_day_halt_ideas", self.day_halt_ideas))
+            return enabled and ideas > 0, ideas
         enabled = self.day_halt_enabled if "day_halt_enabled" not in spec else bool(spec["day_halt_enabled"])
         ideas = self.day_halt_ideas if "day_halt_ideas" not in spec else D(spec["day_halt_ideas"])
         return enabled and ideas > 0, ideas
+
+    def open_risk_cap_for(self, account_key: str = "") -> Decimal:
+        spec = self._spec(account_key)
+        if self._confirmed_proposed(account_key) and "proposed_open_risk_cap_pct" in spec:
+            return D(spec["proposed_open_risk_cap_pct"])
+        if "open_risk_cap_pct" in spec:
+            return D(spec["open_risk_cap_pct"])
+        return self.open_risk_cap_pct
 
     def trade_risk_amount(self, capital: Decimal, account_key: str = "") -> Decimal:
         return D(capital) * self.idea_pct_for(account_key)

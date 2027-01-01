@@ -15,6 +15,8 @@ import scanner as sc  # noqa: E402
 import trade_gate as tg  # noqa: E402
 
 CFG = sc.load_config(ROOT / "scanner_config.yaml")
+CFG = json.loads(json.dumps(CFG))
+CFG["risk"]["accounts"]["f"] = {"account_size": 200000, "account_size_confirmed": True}
 SETTINGS = {"allow_live_algo": False, "max_scan_age_hours": 1e9, "ladder_expiry_hours": 24, "max_quote_age_seconds": 30}
 
 

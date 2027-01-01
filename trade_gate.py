@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import logging
 import sqlite3
 import sys
@@ -120,7 +121,15 @@ def load_accounts(path: Path) -> tuple[list[Account], dict]:
     for a in raw.get("accounts", []):
         if a.get("platform") not in ("mt5", "manual"):
             raise ValueError(f"account {a.get('id')}: platform must be mt5 or manual")
-        accts.append(Account(**{k: v for k, v in a.items() if k in Account.__dataclass_fields__}))
+        fields = {k: v for k, v in a.items() if k in Account.__dataclass_fields__}
+        if str(a.get("id")) == "forexcom" or str(a.get("risk_profile")) == "forexcom":
+            fields.pop("login", None)
+            fields.pop("server", None)
+            login = os.environ.get("FOREXCOM_LOGIN", "").strip()
+            server = os.environ.get("FOREXCOM_SERVER", "").strip()
+            fields["login"] = int(login) if login else None
+            fields["server"] = server
+        accts.append(Account(**fields))
     if not accts:
         raise SystemExit(f"{path.name} lists no accounts")
     return accts, settings
@@ -325,6 +334,10 @@ class Mt5Session:
             self.error = f"terminal is logged in to {info.login}, not {self.acct.login}"
             self.client.shutdown()
             return False
+        if self.acct.server and getattr(info, "server", "") and str(info.server) != str(self.acct.server):
+            self.error = "terminal server does not match the configured server"
+            self.client.shutdown()
+            return False
         self.mode = {0: "demo", 1: "contest", 2: "real"}.get(info.trade_mode, "real")
         self.algo_on = bool(m.terminal_info().trade_allowed)
         return True
@@ -401,7 +414,7 @@ class Mt5Session:
             server_offset = pd.Timestamp(server_now) - now.tz_convert("UTC").tz_localize(None)
         state_path = Path(__file__).resolve().parent / "logs" / "risk_day_state.json"
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        state = read_day_state(state_path)
         acct_state = state.get(self.acct.id) or {}
         deals = self.client.deals(31) if hasattr(self.client, "deals") else []
         if not deals and not acct_state.get("last_closed_trade"):
@@ -452,26 +465,36 @@ class Mt5Session:
                 carried = True
                 net = bv.D(d.get("profit", 0)) + bv.D(d.get("commission", 0)) + bv.D(d.get("swap", 0)) + bv.D(d.get("fee", 0))
                 carried_closed_loss += max(Decimal(0), -net)
-        persisted = acct_state.get("server_day") == day and acct_state.get("midnight_snapshot")
+        persisted = acct_state.get("server_day") == day and (
+            acct_state.get("midnight_snapshot") or acct_state.get("typed_midnight_equity"))
         near_reset = bool(server_now is not None and pd.Timestamp(server_now).hour == 0 and pd.Timestamp(server_now).minute < 5)
+        midnight_snapshot = False
+        typed_midnight = False
         if persisted:
             day_start_balance = bv.D(acct_state["day_start_balance"])
             day_start_equity = bv.D(acct_state["day_start_equity"])
+            midnight_snapshot = bool(acct_state.get("midnight_snapshot"))
+            typed_midnight = bool(acct_state.get("typed_midnight_equity"))
         elif near_reset:
             day_start_equity = equity
+            midnight_snapshot = True
         elif not carried:
             day_start_equity = day_start_balance
         else:
-            # Midnight open profit is unknown. Add carried stop risk so the floor cannot fall.
-            day_start_equity = risklim.day_start_equity_from_fallback(
-                day_start_balance, None, carried_stop + carried_closed_loss)
+            # No real midnight snapshot and a position was carried. Do not estimate equity.
+            typed = getattr(self, "typed_midnight_equity", None)
+            if typed is None:
+                raise MidnightEquityRequired(day_start_balance)
+            day_start_equity = bv.D(typed)
+            typed_midnight = True
         if last_close is None and acct_state.get("last_closed_trade"):
             last_close = pd.Timestamp(acct_state["last_closed_trade"])
         if last_close is None:
             raise ValueError("no closed trade in 31 days of history: inactivity days unknown")
         acct_state = {"server_day": day, "day_start_balance": str(day_start_balance),
                       "day_start_equity": str(day_start_equity),
-                      "midnight_snapshot": True,
+                      "midnight_snapshot": midnight_snapshot,
+                      "typed_midnight_equity": typed_midnight,
                       "last_closed_trade": str(last_close),
                       "peak_equity": str(max(bv.D(acct_state.get("peak_equity") or equity), equity))}
         state[self.acct.id] = acct_state
@@ -524,6 +547,8 @@ class Ticket:
     modifications: list = field(default_factory=list)
     orders: list = field(default_factory=list)
     holds_overnight_or_weekend: Optional[bool] = None
+    idea_pct: Decimal = Decimal("0.005")
+    open_cap_pct: Decimal = Decimal("0.015")
 
     @property
     def symbol(self) -> str:
@@ -542,7 +567,7 @@ class Ticket:
                f"  lots {fmt_levels(self.lots)}{' (entered by you)' if self.lots_manual else ''}"]
         if self.risk is not None:
             out.append(f"  risk at stop {self.risk:,.2f} {cur}   allowed {self.allowed:,.2f} {cur} "
-                       f"({OWNER_RISK.idea_risk_pct * 100:g}% of {self.capital:,.2f}, within the {OWNER_RISK.portfolio_risk_pct * 100:g}% open-risk cap)"
+                       f"({self.idea_pct * 100:g}% of {self.capital:,.2f}, within the {self.open_cap_pct * 100:g}% open-risk cap)"
                        if self.allowed is not None and self.capital is not None else f"  risk at stop {self.risk:,.2f} {cur}")
         out += [f"  note: {n}" for n in self.notes]
         if self.modifications:
@@ -871,6 +896,17 @@ class Gate:
             try:
                 if snap is None:
                     snap = sess.risk_snapshot()
+            except MidnightEquityRequired as exc:
+                typed = self.ask_midnight_equity(acct, limits, exc.day_start_balance)
+                if typed is None:
+                    say("  ! midnight equity is required when a position was carried and no midnight snapshot exists")
+                    return self.finish(t, "blocked", "midnight equity is required")
+                sess.typed_midnight_equity = typed
+                try:
+                    snap = sess.risk_snapshot()
+                except Exception as retry_exc:  # noqa: BLE001
+                    say(f"  ! risk snapshot cannot be built: {retry_exc}")
+                    return self.finish(t, "blocked", f"risk snapshot cannot be built: {retry_exc}")
             except Exception as exc:  # noqa: BLE001
                 say(f"  ! risk snapshot cannot be built: {exc}")
                 return self.finish(t, "blocked", f"risk snapshot cannot be built: {exc}")
@@ -942,7 +978,9 @@ class Gate:
                     say(f"  ! {fp_block}")
                     return self.finish(t, "blocked", fp_block)
             owner = replace(OWNER_RISK, idea_risk_pct=limits.idea_pct_for(key),
-                            portfolio_risk_pct=limits.open_risk_cap_pct)
+                            portfolio_risk_pct=limits.open_risk_cap_for(key))
+            t.idea_pct = limits.idea_pct_for(key)
+            t.open_cap_pct = limits.open_risk_cap_for(key)
             t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), owner)
             if (risklim.account_key_of(acct) == "fundingpips"
                     and str(fp_rules.get("phase")) == "master"
@@ -1070,6 +1108,20 @@ class Gate:
             return self.finish(t, "approved (manual)", "")
         return self.send(t, sess, spec, inst)
 
+    def ask_midnight_equity(self, acct: Account, limits, day_start_balance: Decimal) -> Optional[Decimal]:
+        """Carried position and no midnight snapshot: take the dashboard equity or the firm's floor."""
+        equity = self.p.ask(f"{acct.label}: midnight equity from the dashboard", "")
+        if equity:
+            return Decimal(equity)
+        floor = self.p.ask(f"{acct.label}: firm's current daily-loss floor", "")
+        if not floor:
+            return None
+        pct = limits.effective_daily_pct(risklim.account_key_of(acct)) or limits.personal_daily_loss_pct
+        if pct >= 1:
+            return None
+        # Floor is daily_pct below the day's starting base. Recover that base from the typed floor.
+        return Decimal(floor) / (Decimal(1) - pct)
+
     def typed_snapshot(self, acct: Account, equity: Decimal, reuse: bool = False) -> dict:
         """Disconnected MT5 or a manual account: day start, realized loss and open risk are required."""
         if reuse and getattr(self, "_typed_snap", None):
@@ -1106,7 +1158,10 @@ class Gate:
             if "=" not in part:
                 raise ValueError("open risk by symbol must look like GBPUSD=40 or none")
             sym, amount = part.split("=", 1)
-            out[risklim.normalize_symbol(sym)] = Decimal(amount.strip())
+            value = Decimal(amount.strip())
+            if value < 0:
+                raise ValueError("open risk by symbol cannot be negative")
+            out[risklim.normalize_symbol(sym)] = value
         return out
 
     def ask_decimal(self, q: str, default: str = "") -> Optional[Decimal]:
@@ -1215,6 +1270,24 @@ class Gate:
         return self.finish(t, "sent (algo)", "")
 
 
+def read_day_state(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError("risk_day_state.json is corrupt") from exc
+    if not isinstance(state, dict):
+        raise ValueError("risk_day_state.json is corrupt")
+    return state
+
+
+class MidnightEquityRequired(ValueError):
+    def __init__(self, day_start_balance: Decimal):
+        super().__init__("midnight equity is required")
+        self.day_start_balance = day_start_balance
+
+
 def _halt_path(base: Path) -> Path:
     return Path(base) / "logs" / "risk_halts.json"
 
@@ -1256,14 +1329,23 @@ def persist_halt(base: Path, account_key: str, reason: str) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def clear_halt(base: Path, account_key: str) -> None:
+def clear_halt(base: Path, account_key: str) -> str:
     """Clear a persisted halt on purpose. Command: python trade_gate.py --clear-halt ACCOUNT_KEY"""
     path = _halt_path(base)
     if not path.exists():
-        return
-    data = json.loads(path.read_text(encoding="utf-8"))
+        return f"no halt file for {account_key}"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise json.JSONDecodeError("not an object", path.read_text(encoding="utf-8"), 0)
+    except json.JSONDecodeError:
+        backup = path.with_name("risk_halts.json.corrupt")
+        backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        path.write_text("{}", encoding="utf-8")
+        return f"risk_halts.json is corrupt; backup saved to {backup.name} and the halt file was reset"
     data.pop(account_key, None)
     path.write_text(json.dumps(data), encoding="utf-8")
+    return f"cleared halt for {account_key}"
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1277,9 +1359,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     if a.clear_halt:
-        clear_halt(BASE, a.clear_halt)
-        print(f"cleared halt for {a.clear_halt}")
-        return 0
+        message = clear_halt(BASE, a.clear_halt)
+        print(message)
+        return 1 if "corrupt" in message else 0
     cfg = sc.load_config(Path(a.config))
     accounts, settings = load_accounts(Path(a.accounts))
     scan = Path(a.scan) if a.scan else latest_scan(BASE / cfg["paths"]["output_dir"])

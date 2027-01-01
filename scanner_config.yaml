@@ -115,15 +115,6 @@ risk:
   limits_scope_confirmed: false      # pending owner confirmation
   server_dst_rule: unconfirmed       # ny_plus_7 | eu | unconfirmed
   accounts:
-    d:
-      account_size: 100000
-      account_size_confirmed: true
-    l:
-      account_size: 100000
-      account_size_confirmed: true
-    f:
-      account_size: 200000
-      account_size_confirmed: true
     trade_prime:
       account_size: 100000
       account_size_confirmed: false   # $100K placeholder, pending confirmation
@@ -131,8 +122,7 @@ risk:
       overall_drawdown_pct: 0.05
       rules_status: pending official rules
     forexcom:
-      # FOREX.com MT5 brokerage. Identified by this config key, never by login.
-      server: Forex.com-Live 536
+      # FOREX.com MT5 brokerage. Identified by this config key. Login and server come from FOREXCOM_LOGIN and FOREXCOM_SERVER.
       account_size: null
       account_size_confirmed: false
       idea_risk_pct: 0.005
@@ -145,6 +135,8 @@ risk:
       proposed_idea_risk_ceiling_pct: 0.02
       proposed_personal_daily_loss_pct: 0.04
       proposed_overall_drawdown_pct: 0.15
+      proposed_day_halt_enabled: false
+      proposed_open_risk_cap_pct: 0.04   # placeholder pending the owner
       proposed_limits_confirmed: false   # owner has not confirmed the proposed brokerage limits
       rules_status: proposed brokerage limits unconfirmed; prop limits apply until confirmed
     fundingpips:
