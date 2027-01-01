@@ -106,6 +106,16 @@ class RiskLimits:
             return None
         return self.account_daily_caps.get(str(account_key))
 
+    def firm_daily_pct(self, account_key: str) -> Decimal:
+        """The firm's own daily percent, not the tighter personal or one-loss halt."""
+        spec = self._spec(account_key)
+        if "daily_loss_pct" in spec:
+            return D(spec["daily_loss_pct"])
+        firm = self.daily_cap_pct(account_key)
+        if firm is not None:
+            return firm
+        return self.personal_daily_for(account_key)
+
     def overall_pct_for(self, account_key: str) -> Decimal:
         spec = self._spec(account_key)
         if self._confirmed_proposed(account_key) and "proposed_overall_drawdown_pct" in spec:
@@ -260,9 +270,11 @@ def daily_projection_block(snap: Mapping, new_risk, account_key: str, limits: Ri
     pct = limits.effective_daily_pct(account_key)
     if pct is None:
         return "unknown account key"
-    floor = base - base * pct
+    floor = D(snap["daily_floor"]) if snap.get("daily_floor") is not None else base - base * pct
     projected = equity - D(snap["open_stop_risk"]) - max(D(new_risk), Decimal(0))
-    if equity <= floor or projected <= floor:
+    if equity <= floor:
+        return f"daily loss limit {pct * 100:g}% reached"
+    if projected <= floor:
         return f"daily loss limit {pct * 100:g}%: equity, open stop risk and this trade could reach the floor"
     return None
 
@@ -289,8 +301,11 @@ def new_trade_block_reason(
         cap = (limits.effective_daily_pct(account_key) or limits.personal_daily_for(account_key)) * 100
         return f"daily loss cap {cap:g}% reached for account {account_key}"
     start = peak_equity  # caller passes starting balance in this argument after the review fix
+    projected = D(equity) - max(D(new_risk), Decimal(0))
     if overall_drawdown_breached(start, equity, limits, account_key):
         return f"overall drawdown cap {limits.overall_pct_for(account_key) * 100:g}% reached"
+    if overall_drawdown_breached(start, projected, limits, account_key):
+        return f"overall drawdown cap {limits.overall_pct_for(account_key) * 100:g}%: this trade could breach the overall limit"
     if not bucket_allows(symbol, new_risk, open_risk_by_symbol, capital, limits, account_key):
         name = bucket_name(symbol, limits)
         return f"{name} bucket already holds one trade of risk ({limits.idea_pct_for(account_key) * 100:g}%)"
@@ -431,14 +446,20 @@ def fundingpips_block_reason(rules: Mapping, snap: Mapping, new_risk=0) -> Optio
     daily_pct = D(rules.get("daily_loss_pct", "0.03"))
     daily_floor = fundingpips_daily_floor(day_bal, day_eq, daily_pct)
     # Touching the floor is a breach, so equality blocks.
-    if equity <= daily_floor or projected_equity(equity, risk) <= daily_floor:
+    if equity <= daily_floor:
+        return "FundingPips daily loss limit reached"
+    if projected_equity(equity, risk) <= daily_floor:
         return "FundingPips daily loss limit: equity including floating loss and this stop could reach the 3% floor"
     buffer = D(rules.get("overall_drawdown_pct", "0.05"))
     buffer_floor = fundingpips_buffer_floor(size, buffer)
-    if min(equity, balance) <= buffer_floor or projected_equity(min(equity, balance), risk) <= buffer_floor:
+    if min(equity, balance) <= buffer_floor:
+        return "vi overall buffer reached: 5% static floor"
+    if projected_equity(min(equity, balance), risk) <= buffer_floor:
         return "vi overall buffer: equity or balance could reach the 5% static floor"
     official_floor = fundingpips_max_floor(size, rules.get("max_loss_pct", "0.06"))
-    if min(equity, balance) <= official_floor or projected_equity(min(equity, balance), risk) <= official_floor:
+    if min(equity, balance) <= official_floor:
+        return "FundingPips max loss reached"
+    if projected_equity(min(equity, balance), risk) <= official_floor:
         return "FundingPips max loss: equity or balance could reach the static 6% floor"
     days = snap.get("days_since_closed_trade")
     if days is None:

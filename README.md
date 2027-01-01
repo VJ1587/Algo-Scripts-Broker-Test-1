@@ -489,10 +489,11 @@ The trade gate needs balance and equity from the MT5 server reset. `snapshot_mid
 
 On Windows, open Task Scheduler and create a task:
 
-1. Trigger: Daily. Set the start time to the broker server midnight in local time. For a New York+7 server that is 17:00 America/New_York, which is 00:00 on the server clock.
+1. Trigger: Daily, and repeat the task every 2 minutes for 20 minutes. Cover both 17:00 and 18:00 America/New_York, because a mismatch week can move server midnight to 18:00 New York.
 2. Action: Start a program. Program: the virtual environment `python.exe`. Arguments: `snapshot_midnight.py`. Start in: this repository folder.
-3. Conditions: wake the computer if needed, and leave the MT5 terminal open and logged in.
-4. If the server follows EU daylight saving, confirm `risk.server_dst_rule` before relying on the clock. Until then the gate treats a missing snapshot plus a carried position as a prompt, and blocks if midnight equity is not typed.
+3. The script saves only when a fresh tick shows the server clock is within 0-10 minutes after midnight. It skips a disconnected terminal, a stale tick, and non-positive equity, and it does not overwrite a snapshot already saved for that server day.
+4. Conditions: wake the computer if needed, and leave the MT5 terminal open and logged in.
+5. If the server follows EU daylight saving, confirm `risk.server_dst_rule` before relying on the clock. Until then the gate treats a missing snapshot plus a carried position as a prompt, and blocks if midnight equity is not typed.
 
 FOREX.com login and server are read only from `FOREXCOM_LOGIN` and `FOREXCOM_SERVER`. Do not put those values in `accounts.yaml` or `scanner_config.yaml`.
 

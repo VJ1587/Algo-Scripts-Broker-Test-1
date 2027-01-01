@@ -127,7 +127,7 @@ def load_accounts(path: Path) -> tuple[list[Account], dict]:
             fields.pop("server", None)
             login = os.environ.get("FOREXCOM_LOGIN", "").strip()
             server = os.environ.get("FOREXCOM_SERVER", "").strip()
-            fields["login"] = int(login) if login else None
+            fields["login"] = int(login) if login.isdigit() else None
             fields["server"] = server
         accts.append(Account(**fields))
     if not accts:
@@ -330,6 +330,15 @@ class Mt5Session:
             return False
         m = self.client.mt5
         info = m.account_info()
+        forexcom = self.acct.id == "forexcom" or self.acct.risk_profile == "forexcom"
+        if forexcom and (not self.acct.login or not self.acct.server):
+            self.error = "FOREXCOM_LOGIN and FOREXCOM_SERVER are required"
+            self.client.shutdown()
+            return False
+        if forexcom and not str(getattr(info, "server", "") or "").strip():
+            self.error = "terminal server is empty"
+            self.client.shutdown()
+            return False
         if self.acct.login and info.login != int(self.acct.login):
             self.error = f"terminal is logged in to {info.login}, not {self.acct.login}"
             self.client.shutdown()
@@ -465,6 +474,8 @@ class Mt5Session:
                 carried = True
                 net = bv.D(d.get("profit", 0)) + bv.D(d.get("commission", 0)) + bv.D(d.get("swap", 0)) + bv.D(d.get("fee", 0))
                 carried_closed_loss += max(Decimal(0), -net)
+        if int(acct_state.get("state_version") or 0) != 2:
+            acct_state = {}
         persisted = acct_state.get("server_day") == day and (
             acct_state.get("midnight_snapshot") or acct_state.get("typed_midnight_equity"))
         near_reset = bool(server_now is not None and pd.Timestamp(server_now).hour == 0 and pd.Timestamp(server_now).minute < 5)
@@ -491,14 +502,14 @@ class Mt5Session:
             last_close = pd.Timestamp(acct_state["last_closed_trade"])
         if last_close is None:
             raise ValueError("no closed trade in 31 days of history: inactivity days unknown")
-        acct_state = {"server_day": day, "day_start_balance": str(day_start_balance),
+        acct_state = {"state_version": 2, "server_day": day, "day_start_balance": str(day_start_balance),
                       "day_start_equity": str(day_start_equity),
                       "midnight_snapshot": midnight_snapshot,
                       "typed_midnight_equity": typed_midnight,
                       "last_closed_trade": str(last_close),
                       "peak_equity": str(max(bv.D(acct_state.get("peak_equity") or equity), equity))}
         state[self.acct.id] = acct_state
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+        atomic_write(state_path, json.dumps(state))
         days = int((now - last_close).total_seconds() // 86400)
         peak = bv.D(acct_state["peak_equity"])
         return {
@@ -897,7 +908,11 @@ class Gate:
                 if snap is None:
                     snap = sess.risk_snapshot()
             except MidnightEquityRequired as exc:
-                typed = self.ask_midnight_equity(acct, limits, exc.day_start_balance)
+                try:
+                    typed = self.ask_midnight_equity(acct, limits, exc.day_start_balance)
+                except ValueError as bad:
+                    say(f"  ! {bad}")
+                    return self.finish(t, "blocked", str(bad))
                 if typed is None:
                     say("  ! midnight equity is required when a position was carried and no midnight snapshot exists")
                     return self.finish(t, "blocked", "midnight equity is required")
@@ -935,6 +950,11 @@ class Gate:
                 t.notes.append(warn)
             snap = dict(snap)
             snap["starting_balance"] = Decimal(str(rules["account_size"]))
+            if getattr(self, "_typed_daily_floor", None) is not None:
+                snap["daily_floor"] = self._typed_daily_floor
+                if Decimal(str(snap["equity"])) <= self._typed_daily_floor:
+                    say("  ! equity is at or below the typed daily-loss floor")
+                    return self.finish(t, "blocked", "equity is at or below the typed daily-loss floor")
             block = risklim.new_trade_block_reason(
                 symbol=row["symbol"],
                 new_risk=Decimal(0),
@@ -1049,13 +1069,28 @@ class Gate:
             if not snap:
                 return self.finish(t, "blocked", "risk snapshot cannot be built")
             snap = dict(snap)
+            rules = limits.account_rules.get(risklim.account_key_of(acct)) or {}
+            if rules.get("account_size") is not None:
+                snap["starting_balance"] = Decimal(str(rules["account_size"]))
+            if getattr(self, "_typed_daily_floor", None) is not None:
+                snap["daily_floor"] = self._typed_daily_floor
             if t.holds_overnight_or_weekend is not None:
                 snap["holds_overnight_or_weekend"] = t.holds_overnight_or_weekend
             daily_block = risklim.daily_projection_block(snap, t.risk, risklim.account_key_of(acct), limits)
             if daily_block:
-                persist_halt(self.base, risklim.account_key_of(acct), daily_block)
+                if _limit_halt(daily_block):
+                    persist_halt(self.base, risklim.account_key_of(acct), daily_block)
                 say(f"  ! {daily_block}")
                 return self.finish(t, "blocked", daily_block)
+            start = Decimal(str(snap.get("starting_balance") or 0))
+            projected_equity = Decimal(str(snap["equity"])) - t.risk
+            if risklim.overall_drawdown_breached(start, projected_equity, limits, risklim.account_key_of(acct)):
+                why = f"overall drawdown cap {limits.overall_pct_for(risklim.account_key_of(acct)) * 100:g}%: this trade could breach the overall limit"
+                if risklim.overall_drawdown_breached(start, Decimal(str(snap["equity"])), limits, risklim.account_key_of(acct)):
+                    why = f"overall drawdown cap {limits.overall_pct_for(risklim.account_key_of(acct)) * 100:g}% reached"
+                    persist_halt(self.base, risklim.account_key_of(acct), why)
+                say(f"  ! {why}")
+                return self.finish(t, "blocked", why)
             if not risklim.bucket_allows(row["symbol"], t.risk, snap.get("open_risk_by_symbol") or {}, t.capital or Decimal(0), limits, risklim.account_key_of(acct)):
                 why = "correlation bucket already holds one trade of risk"
                 say(f"  ! {why}")
@@ -1112,15 +1147,17 @@ class Gate:
         """Carried position and no midnight snapshot: take the dashboard equity or the firm's floor."""
         equity = self.p.ask(f"{acct.label}: midnight equity from the dashboard", "")
         if equity:
-            return Decimal(equity)
+            return parse_typed_number(equity, "midnight equity", positive=True)
         floor = self.p.ask(f"{acct.label}: firm's current daily-loss floor", "")
         if not floor:
             return None
-        pct = limits.effective_daily_pct(risklim.account_key_of(acct)) or limits.personal_daily_loss_pct
+        floor_value = parse_typed_number(floor, "daily-loss floor", positive=True)
+        self._typed_daily_floor = floor_value
+        pct = limits.firm_daily_pct(risklim.account_key_of(acct))
         if pct >= 1:
             return None
-        # Floor is daily_pct below the day's starting base. Recover that base from the typed floor.
-        return Decimal(floor) / (Decimal(1) - pct)
+        # Convert with the firm's own daily percent, not the tighter personal halt.
+        return floor_value / (Decimal(1) - pct)
 
     def typed_snapshot(self, acct: Account, equity: Decimal, reuse: bool = False) -> dict:
         """Disconnected MT5 or a manual account: day start, realized loss and open risk are required."""
@@ -1131,7 +1168,8 @@ class Gate:
             raw = self.p.ask(f"{acct.label}: {label}", "")
             if raw == "":
                 raise ValueError(f"{label} is required when MT5 is not connected")
-            return Decimal(raw)
+            allow_zero = label in ("today's realized loss", "open stop risk", "days since last closed trade")
+            return parse_typed_number(raw, label, positive=not allow_zero, allow_zero=allow_zero)
 
         snap = {
             "balance": equity, "equity": equity,
@@ -1270,6 +1308,29 @@ class Gate:
         return self.finish(t, "sent (algo)", "")
 
 
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def parse_typed_number(raw: str, label: str, positive: bool = False, allow_zero: bool = False) -> Decimal:
+    try:
+        value = Decimal(str(raw).strip())
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"{label} is not a number") from exc
+    if not value.is_finite():
+        raise ValueError(f"{label} must be a finite number")
+    if positive and value <= 0:
+        raise ValueError(f"{label} must be greater than zero")
+    if allow_zero and value < 0:
+        raise ValueError(f"{label} cannot be negative")
+    if not positive and not allow_zero and value < 0:
+        raise ValueError(f"{label} cannot be negative")
+    return value
+
+
 def read_day_state(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -1298,6 +1359,8 @@ def manual_snapshot(base: Path, acct: Account, equity: Decimal) -> dict:
 
 def _limit_halt(reason: str) -> bool:
     text = (reason or "").lower()
+    if "could" in text:
+        return False
     if any(word in text for word in ("news", "speech", "bucket", "overnight", "weekend", "hold")):
         return False
     return any(word in text for word in ("daily", "overall", "drawdown", "halt", "inactivity", "max loss", "per-trade", "floor"))
@@ -1326,7 +1389,7 @@ def persist_halt(base: Path, account_key: str, reason: str) -> None:
     if not isinstance(data, dict):
         data = {}
     data[account_key] = {"reason": reason}
-    path.write_text(json.dumps(data), encoding="utf-8")
+    atomic_write(path, json.dumps(data))
 
 
 def clear_halt(base: Path, account_key: str) -> str:
