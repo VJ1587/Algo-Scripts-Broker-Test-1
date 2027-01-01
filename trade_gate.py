@@ -423,10 +423,7 @@ class Mt5Session:
                         server_now = pd.to_datetime(int(tick.time), unit="s")
         except Exception:  # noqa: BLE001
             server_now = None
-        try:
-            dst_rule = str(sc.load_config(Path(__file__).resolve().parent / "scanner_config.yaml").get("risk", {}).get("server_dst_rule", "unconfirmed"))
-        except Exception:  # noqa: BLE001
-            dst_rule = "unconfirmed"
+        dst_rule = self.dst_rule
         # Unconfirmed mismatch weeks stay on the later 18:00 NY boundary, whatever the tick says.
         day_server = None if risklim.unconfirmed_mismatch(dst_rule, now) else server_now
         day = str(risklim.server_day_id(now, dst_rule=dst_rule, server_now=day_server))
@@ -1190,6 +1187,11 @@ class Gate:
             return self.finish(t, "blocked", why)
         if self.p.ask(f"Type {CONFIRM_WORD} to {act}. Anything else cancels") != CONFIRM_WORD:
             return self.finish(t, "cancelled", "not confirmed")
+        dst_rule = str((self.cfg.get("risk") or {}).get("server_dst_rule", "unconfirmed"))
+        if risklim.unconfirmed_mismatch(dst_rule, self.now()):
+            why = "set server_dst_rule (eu or ny_plus_7) before trading this week"
+            say(f"  ! {why}")
+            return self.finish(t, "blocked", why)
         try:
             capture_ticket(RiskJournal(self.base / "logs" / "original_risk.sqlite"), t, spec, self.now())
         except (ValueError, OSError, ArithmeticError, sqlite3.Error) as exc:
