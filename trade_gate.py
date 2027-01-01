@@ -416,22 +416,19 @@ class Mt5Session:
         try:
             tick = self.mt5.symbol_info_tick(next(iter(self.acct.symbols.values()), "EURUSD"))
             if tick and getattr(tick, "time", 0):
-                settings = [self.client.server_time]
-                if str(self.dst_rule).lower() == "unconfirmed" and risklim.is_dst_mismatch(now):
-                    settings = ["ny_close", 2]
-                for setting in settings:
-                    tick_utc = sc.mt5_to_utc([int(tick.time)], setting)[0]
+                if not risklim.unconfirmed_mismatch(self.dst_rule, now):
+                    tick_utc = self.client.ts(int(tick.time))
                     if abs((now - tick_utc).total_seconds()) <= 180:
                         server_now = pd.to_datetime(int(tick.time), unit="s")
-                        self.client.server_time = setting
-                        break
         except Exception:  # noqa: BLE001
             server_now = None
         try:
             dst_rule = str(sc.load_config(Path(__file__).resolve().parent / "scanner_config.yaml").get("risk", {}).get("server_dst_rule", "unconfirmed"))
         except Exception:  # noqa: BLE001
             dst_rule = "unconfirmed"
-        day = str(risklim.server_day_id(now, dst_rule=dst_rule, server_now=server_now))
+        # Unconfirmed mismatch weeks stay on the later 18:00 NY boundary, whatever the tick says.
+        day_server = None if risklim.unconfirmed_mismatch(dst_rule, now) else server_now
+        day = str(risklim.server_day_id(now, dst_rule=dst_rule, server_now=day_server))
         server_offset = None
         if server_now is not None:
             server_offset = pd.Timestamp(server_now) - now.tz_convert("UTC").tz_localize(None)
@@ -490,9 +487,12 @@ class Mt5Session:
                 carried_closed_loss += max(Decimal(0), -net)
         if int(acct_state.get("state_version") or 0) != 2:
             acct_state = {}
+        unsafe_clock = risklim.unconfirmed_mismatch(dst_rule, now)
         persisted = acct_state.get("server_day") == day and (
-            acct_state.get("midnight_snapshot") or acct_state.get("typed_midnight_equity"))
-        near_reset = bool(server_now is not None and pd.Timestamp(server_now).hour == 0 and pd.Timestamp(server_now).minute < 5)
+            acct_state.get("typed_midnight_equity") or (acct_state.get("midnight_snapshot") and not unsafe_clock))
+        near_reset = bool(
+            not unsafe_clock and server_now is not None
+            and pd.Timestamp(server_now).hour == 0 and pd.Timestamp(server_now).minute < 5)
         midnight_snapshot = False
         typed_midnight = False
         if persisted:
@@ -503,7 +503,7 @@ class Mt5Session:
         elif near_reset:
             day_start_equity = equity
             midnight_snapshot = True
-        elif not carried:
+        elif not carried and not unsafe_clock:
             day_start_equity = day_start_balance
         else:
             # No real midnight snapshot and a position was carried. Do not estimate equity.

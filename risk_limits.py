@@ -318,6 +318,11 @@ def fundingpips_rules(limits: RiskLimits) -> dict:
     return dict(limits.account_rules.get("fundingpips") or {})
 
 
+def unconfirmed_mismatch(rule: str, now) -> bool:
+    """Unconfirmed DST rule during a US/EU mismatch week. Do not trust either clock."""
+    return str(rule or "").lower() == "unconfirmed" and is_dst_mismatch(now)
+
+
 def server_time_setting(rule: str, now) -> object:
     """MT5 conversion rule. EU servers sit at UTC+2 during the US/EU mismatch weeks."""
     if str(rule or "").lower() == "eu" and is_dst_mismatch(now):

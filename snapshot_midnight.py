@@ -26,16 +26,10 @@ def fresh_server_now(sess, acct, now) -> object:
     if not tick or not getattr(tick, "time", 0):
         return None
     server_secs = int(tick.time)
-    candidates = [sess.client.server_time]
-    if str(getattr(sess, "dst_rule", "")).lower() == "unconfirmed" and risklim.is_dst_mismatch(now):
-        candidates = ["ny_close", 2]
-    fresh = False
-    for setting in candidates:
-        tick_utc = sc.mt5_to_utc([server_secs], setting)[0]
-        if abs((now - tick_utc).total_seconds()) <= 180:
-            fresh = True
-            break
-    if not fresh:
+    if risklim.unconfirmed_mismatch(getattr(sess, "dst_rule", "unconfirmed"), now):
+        return None
+    tick_utc = sess.client.ts(server_secs)
+    if abs((now - tick_utc).total_seconds()) > 180:
         return None
     return pd.to_datetime(server_secs, unit="s")
 
@@ -60,6 +54,10 @@ def main() -> int:
     now = pd.Timestamp.now(tz="UTC")
     wrote = 0
     failed = False
+    not_midnight = False
+    if risklim.unconfirmed_mismatch(rule, now):
+        print("unconfirmed mismatch week: midnight snapshot not saved; type midnight equity or the firm floor")
+        return 0
     forexcom_needed = any(a.id == "forexcom" or a.risk_profile == "forexcom" for a in accounts)
     if forexcom_needed and (not os.environ.get("FOREXCOM_LOGIN", "").strip() or not os.environ.get("FOREXCOM_SERVER", "").strip()):
         print("FOREXCOM_LOGIN and FOREXCOM_SERVER are required")
@@ -89,8 +87,8 @@ def main() -> int:
                 failed = True
                 continue
             if not should_save(server_now):
-                print(f"{acct.id}: outside the 0-10 minute window after server midnight")
-                failed = True
+                print(f"{acct.id}: not midnight")
+                not_midnight = True
                 continue
             day = str(risklim.server_day_id(now, dst_rule=rule, server_now=server_now))
             prev = state.get(acct.id) or {}
@@ -120,7 +118,11 @@ def main() -> int:
             sess.close()
     if wrote:
         tg.atomic_write(state_path, json.dumps(state))
-    return 1 if failed else 0
+    if failed:
+        return 1
+    if not_midnight and not wrote:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

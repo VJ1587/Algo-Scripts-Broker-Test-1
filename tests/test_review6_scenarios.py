@@ -81,7 +81,7 @@ def test_snapshot_does_not_overwrite_a_typed_midnight_value():
 
 def test_skipped_snapshot_and_missing_forexcom_env_exit_nonzero(monkeypatch):
     src = (ROOT / "snapshot_midnight.py").read_text(encoding="utf-8")
-    assert "return 1 if failed else 0" in src
+    assert "return 1" in src and "return 2" in src
     monkeypatch.delenv("FOREXCOM_LOGIN", raising=False)
     monkeypatch.delenv("FOREXCOM_SERVER", raising=False)
     assert "FOREXCOM_LOGIN and FOREXCOM_SERVER are required" in (ROOT / "trade_gate.py").read_text(encoding="utf-8")
