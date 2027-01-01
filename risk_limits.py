@@ -11,6 +11,9 @@ from decimal import Decimal
 from typing import Iterable, Mapping, Optional
 
 DEFAULT_IDEA_RISK_PCT = Decimal("0.005")
+IDEA_RISK_CEILING = Decimal("0.005")
+DEFAULT_PERSONAL_DAILY_PCT = Decimal("0.01")
+DEFAULT_OPEN_RISK_CAP_PCT = Decimal("0.015")
 DEFAULT_OVERALL_DD_PCT = Decimal("0.05")
 DEFAULT_DAY_HALT_IDEAS = Decimal("1")
 
@@ -31,7 +34,10 @@ def D(value) -> Decimal:
 @dataclass(frozen=True)
 class RiskLimits:
     idea_risk_pct: Decimal = DEFAULT_IDEA_RISK_PCT
+    personal_daily_loss_pct: Decimal = DEFAULT_PERSONAL_DAILY_PCT
+    open_risk_cap_pct: Decimal = DEFAULT_OPEN_RISK_CAP_PCT
     overall_drawdown_pct: Decimal = DEFAULT_OVERALL_DD_PCT
+    day_halt_enabled: bool = True
     day_halt_ideas: Decimal = DEFAULT_DAY_HALT_IDEAS
     account_daily_caps: dict = field(default_factory=lambda: dict(DEFAULT_ACCOUNT_DAILY_CAPS))
     account_rules: dict = field(default_factory=dict)
@@ -50,6 +56,22 @@ class RiskLimits:
             return None
         return self.account_daily_caps.get(str(account_key))
 
+    def overall_pct_for(self, account_key: str) -> Decimal:
+        spec = self.account_rules.get(str(account_key)) or {}
+        if "overall_drawdown_pct" in spec:
+            return D(spec["overall_drawdown_pct"])
+        return self.overall_drawdown_pct
+
+    def effective_daily_pct(self, account_key: str) -> Optional[Decimal]:
+        """Lowest of the personal daily limit, the firm daily cap, and the one-loss halt when enabled."""
+        caps = [self.personal_daily_loss_pct]
+        firm = self.daily_cap_pct(account_key)
+        if firm is not None:
+            caps.append(firm)
+        if self.day_halt_enabled and self.day_halt_ideas > 0:
+            caps.append(self.idea_risk_pct * self.day_halt_ideas)
+        return min(caps)
+
 
 def load_risk_limits(cfg: Optional[Mapping] = None) -> RiskLimits:
     raw = dict((cfg or {}).get("risk") or {})
@@ -63,10 +85,19 @@ def load_risk_limits(cfg: Optional[Mapping] = None) -> RiskLimits:
         else:
             caps[str(key)] = D(spec)
     buckets = raw.get("buckets") or {}
+    idea = D(raw.get("idea_risk_pct", DEFAULT_IDEA_RISK_PCT))
+    ceiling = D(raw.get("idea_risk_ceiling_pct", IDEA_RISK_CEILING))
+    if idea > ceiling:
+        raise ValueError(f"idea_risk_pct {idea} is above the hard ceiling {ceiling}")
+    halt_ideas = D(raw.get("day_halt_ideas", DEFAULT_DAY_HALT_IDEAS))
+    halt_on = bool(raw.get("day_halt_enabled", True)) and halt_ideas > 0
     return RiskLimits(
-        idea_risk_pct=D(raw.get("idea_risk_pct", DEFAULT_IDEA_RISK_PCT)),
+        idea_risk_pct=idea,
+        personal_daily_loss_pct=D(raw.get("personal_daily_loss_pct", DEFAULT_PERSONAL_DAILY_PCT)),
+        open_risk_cap_pct=D(raw.get("open_risk_cap_pct", DEFAULT_OPEN_RISK_CAP_PCT)),
         overall_drawdown_pct=D(raw.get("overall_drawdown_pct", DEFAULT_OVERALL_DD_PCT)),
-        day_halt_ideas=D(raw.get("day_halt_ideas", DEFAULT_DAY_HALT_IDEAS)),
+        day_halt_enabled=halt_on,
+        day_halt_ideas=halt_ideas,
         account_daily_caps=caps,
         account_rules=rules,
         usd_bucket=tuple(buckets.get("usd") or USD_BUCKET),
@@ -74,8 +105,16 @@ def load_risk_limits(cfg: Optional[Mapping] = None) -> RiskLimits:
     )
 
 
+def normalize_symbol(symbol: str) -> str:
+    """Drop broker suffixes such as GBPUSD.r or XAUUSD.a."""
+    sym = (symbol or "").upper().strip()
+    if "." in sym:
+        sym = sym.split(".", 1)[0]
+    return sym
+
+
 def bucket_name(symbol: str, limits: RiskLimits) -> Optional[str]:
-    sym = (symbol or "").upper()
+    sym = normalize_symbol(symbol)
     if sym in {s.upper() for s in limits.usd_bucket}:
         return "usd"
     if sym in {s.upper() for s in limits.macro_bucket}:
@@ -91,31 +130,37 @@ def bucket_open_risk(symbol: str, open_risk_by_symbol: Mapping[str, Decimal], li
     wanted = {s.upper() for s in members}
     total = Decimal(0)
     for sym, risk in open_risk_by_symbol.items():
-        if str(sym).upper() in wanted:
+        if normalize_symbol(sym) in wanted:
             total += D(risk)
     return total
 
 
 def day_loss_halted(realized_loss: Decimal, capital: Decimal, limits: RiskLimits) -> bool:
-    """Halt once realized loss reaches one configured trade of risk."""
+    """Halt once realized loss reaches one configured trade of risk. Off when the switch is disabled."""
+    if not limits.day_halt_enabled or limits.day_halt_ideas <= 0:
+        return False
     if capital <= 0:
         return True
     return D(realized_loss) >= limits.trade_risk_amount(capital) * limits.day_halt_ideas
 
 
 def daily_cap_breached(realized_loss: Decimal, capital: Decimal, account_key: str, limits: RiskLimits) -> bool:
-    cap = limits.daily_cap_pct(account_key)
-    if cap is None or capital <= 0:
-        return False
+    if not account_key or capital <= 0:
+        return True
+    cap = limits.effective_daily_pct(account_key)
+    if cap is None:
+        return True
     return D(realized_loss) >= D(capital) * cap
 
 
-def overall_drawdown_breached(peak_equity: Decimal, equity: Decimal, limits: RiskLimits) -> bool:
-    peak = D(peak_equity)
-    if peak <= 0:
-        return False
-    dd = (peak - D(equity)) / peak
-    return dd >= limits.overall_drawdown_pct
+def overall_drawdown_breached(starting_balance: Decimal, equity: Decimal, limits: RiskLimits,
+                              account_key: str = "") -> bool:
+    """Loss from the starting balance, measured on equity. Missing reference fails closed."""
+    start = D(starting_balance)
+    if start <= 0:
+        return True
+    pct = limits.overall_pct_for(account_key) if account_key else limits.overall_drawdown_pct
+    return (start - D(equity)) / start >= pct
 
 
 def bucket_allows(symbol: str, new_risk: Decimal, open_risk_by_symbol: Mapping[str, Decimal],
@@ -125,6 +170,25 @@ def bucket_allows(symbol: str, new_risk: Decimal, open_risk_by_symbol: Mapping[s
         return True
     combined = bucket_open_risk(symbol, open_risk_by_symbol, limits) + D(new_risk)
     return combined <= limits.trade_risk_amount(capital)
+
+
+def daily_projection_block(snap: Mapping, new_risk, account_key: str, limits: RiskLimits) -> Optional[str]:
+    """Equity already includes floating P&L. Add open stop risk and the new trade's stop risk."""
+    needed = ("equity", "day_start_balance", "day_start_equity", "open_stop_risk")
+    if any(snap.get(k) is None for k in needed):
+        return "daily risk snapshot is incomplete"
+    equity = D(snap["equity"])
+    base = daily_loss_base(snap["day_start_balance"], snap["day_start_equity"])
+    if base <= 0:
+        return "daily loss base is missing"
+    pct = limits.effective_daily_pct(account_key)
+    if pct is None:
+        return "unknown account key"
+    floor = base - base * pct
+    projected = equity - D(snap["open_stop_risk"]) - max(D(new_risk), Decimal(0))
+    if equity <= floor or projected <= floor:
+        return f"daily loss limit {pct * 100:g}%: equity, open stop risk and this trade could reach the floor"
+    return None
 
 
 def new_trade_block_reason(
@@ -139,14 +203,17 @@ def new_trade_block_reason(
     open_risk_by_symbol: Mapping[str, Decimal],
     limits: RiskLimits,
 ) -> Optional[str]:
+    if not account_key:
+        return "unknown account key"
     if day_loss_halted(realized_loss_today, capital, limits):
         pct = limits.day_halt_pct * 100
         return f"day-loss halt: realized loss reached one trade of risk ({pct:g}%)"
-    if daily_cap_breached(realized_loss_today, capital, account_key, limits):
-        cap = limits.daily_cap_pct(account_key) * 100
+    if daily_cap_breached(realized_loss_today, capital, account_key or "mt5_demo", limits):
+        cap = (limits.effective_daily_pct(account_key) or limits.personal_daily_loss_pct) * 100
         return f"daily loss cap {cap:g}% reached for account {account_key}"
-    if overall_drawdown_breached(peak_equity, equity, limits):
-        return f"overall drawdown cap {limits.overall_drawdown_pct * 100:g}% reached"
+    start = peak_equity  # caller passes starting balance in this argument after the review fix
+    if overall_drawdown_breached(start, equity, limits, account_key):
+        return f"overall drawdown cap {limits.overall_pct_for(account_key) * 100:g}% reached"
     if not bucket_allows(symbol, new_risk, open_risk_by_symbol, capital, limits):
         name = bucket_name(symbol, limits)
         return f"{name} bucket already holds one trade of risk ({limits.idea_risk_pct * 100:g}%)"
@@ -213,8 +280,6 @@ def fundingpips_warnings(rules: Mapping, snap: Mapping) -> list[str]:
     warn_days = int(rules.get("inactivity_warn_days", 25))
     if days is not None and int(days) >= warn_days:
         warns.append(f"FundingPips inactivity: no fully closed trade in {int(days)} days (warn at {warn_days}, breach at {int(rules.get('inactivity_breach_days', 30))})")
-    if str(rules.get("phase", "evaluation")) == "master" and not bool(rules.get("swing_addon", False)):
-        warns.append("FundingPips Master without Swing add-on: overnight and weekend positions are auto-closed")
     return warns
 
 
@@ -231,8 +296,10 @@ def fundingpips_block_reason(rules: Mapping, snap: Mapping, new_risk=0) -> Optio
     equity = D(snap.get("equity", size))
     balance = D(snap.get("balance", equity))
     risk = max(D(new_risk), Decimal(0))
-    day_bal = snap.get("day_start_balance", balance)
-    day_eq = snap.get("day_start_equity", equity)
+    if snap.get("day_start_balance") is None or snap.get("day_start_equity") is None:
+        return "FundingPips day-start balance or equity is missing"
+    day_bal = snap.get("day_start_balance")
+    day_eq = snap.get("day_start_equity")
     daily_pct = D(rules.get("daily_loss_pct", "0.03"))
     daily_floor = fundingpips_daily_floor(day_bal, day_eq, daily_pct)
     # Touching the floor is a breach, so equality blocks.
@@ -246,13 +313,19 @@ def fundingpips_block_reason(rules: Mapping, snap: Mapping, new_risk=0) -> Optio
     if min(equity, balance) <= official_floor or projected_equity(min(equity, balance), risk) <= official_floor:
         return "FundingPips max loss: equity or balance could reach the static 6% floor"
     days = snap.get("days_since_closed_trade")
+    if days is None:
+        return "FundingPips inactivity days are missing"
     breach_days = int(rules.get("inactivity_breach_days", 30))
-    if days is not None and int(days) >= breach_days:
+    if int(days) >= breach_days:
         return f"FundingPips inactivity: no fully closed trade in {int(days)} days"
     if str(rules.get("phase")) == "master" and str(rules.get("reward_cycle", "")) == "on_demand":
         cap = size * D(rules.get("master_idea_risk_pct", "0.01"))
-        if risk >= cap:
-            return "FundingPips Master on-demand: this trade idea's risk is not below 1% of account size"
+        idea_loss = D(snap.get("idea_closed_loss", 0)) + D(snap.get("idea_floating_loss", 0)) + risk
+        if idea_loss >= cap:
+            return "FundingPips Master on-demand: closed plus floating loss on this idea is not below 1%"
+    if str(rules.get("phase")) == "master" and not bool(rules.get("swing_addon", False)):
+        if snap.get("holds_overnight_or_weekend"):
+            return "FundingPips Master without Swing add-on: overnight and weekend holds are blocked"
     return None
 
 
@@ -261,14 +334,27 @@ def master_news_block(rules: Mapping, events, currencies, now) -> Optional[str]:
     if str(rules.get("phase", "evaluation")) != "master":
         return None
     if events is None or getattr(events, "empty", True):
-        return None
+        return "FundingPips Master news calendar is empty"
     import news as newsmod
     window = float(rules.get("master_news_window_minutes", 5))
     near = newsmod.events_near(events, list(currencies or []), now, window, impacts=("High",))
-    if near.empty:
-        return None
-    e = near.iloc[0]
-    return f"FundingPips Master news window: {e['currency']} {e['title']} within {window:.0f} min"
+    if not near.empty:
+        e = near.iloc[0]
+        return f"FundingPips Master news window: {e['currency']} {e['title']} within {window:.0f} min"
+    # Speeches stay blocked until 5 minutes after they end. With no end time, assume 60 minutes.
+    import pandas as pd
+    high = newsmod.red(events, ("High",))
+    for _, e in high.iterrows():
+        title = str(e.get("title", "")).lower()
+        if not any(word in title for word in ("speech", "speaks", "testimony", "remarks")):
+            continue
+        if currencies and e.get("currency") not in list(currencies):
+            continue
+        start = pd.Timestamp(e["event_time"])
+        end = pd.Timestamp(e["end_time"]) if "end_time" in e and pd.notna(e.get("end_time")) else start + pd.Timedelta(minutes=60)
+        if start - pd.Timedelta(minutes=window) <= now <= end + pd.Timedelta(minutes=window):
+            return f"FundingPips Master speech window: {e['currency']} {e['title']}"
+    return None
 
 
 def account_key_of(account) -> str:

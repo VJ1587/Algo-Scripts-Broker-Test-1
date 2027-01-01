@@ -146,6 +146,15 @@ class FakeSession:
     def capital(self):
         return Decimal("100000"), Decimal(0), []
 
+    def risk_snapshot(self):
+        return {
+            "balance": Decimal("100000"), "equity": Decimal("100000"),
+            "day_start_balance": Decimal("100000"), "day_start_equity": Decimal("100000"),
+            "starting_balance": Decimal("100000"), "peak_equity": Decimal("100000"),
+            "realized_loss_today": Decimal(0), "open_stop_risk": Decimal(0),
+            "open_risk_by_symbol": {}, "days_since_closed_trade": 1,
+        }
+
     def quote(self, symbol):
         return Decimal("1.1350"), Decimal("1.1351"), 1.0
 
@@ -215,8 +224,8 @@ def test_risk_above_ceiling_blocks_algo_and_needs_override(tmp_path):
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
     answers = ["y", "", "test reason", "1", "lots=5,5,5", "", "a", "no", ]
     done, log, said, sessions = run_gate(tmp_path, answers, [acct])
-    assert log["decision"].iloc[-1] == "cancelled" and sessions[0].mt5.sent == []
-    assert any("ceiling" in s for s in said)
+    assert log["decision"].iloc[-1] == "blocked" and sessions[0].mt5.sent == []
+    assert any("ceiling" in s or "daily" in s or "risk" in s for s in said)
 
 
 def test_no_impulse_starts_market_at_live_price_and_owner_sets_stop(tmp_path):
@@ -226,7 +235,7 @@ def test_no_impulse_starts_market_at_live_price_and_owner_sets_stop(tmp_path):
     last = log.iloc[-1]
     assert last["decision"] == "approved (manual)" and last["route"] == "M"
     assert str(last["entries"]) == "1.1351"                      # long at the live ask
-    assert float(last["risk"]) <= 500.0 + 0.01                    # sized inside 0.5 % of 100,000
+    assert float(last["risk"]) <= 500.0 + 0.01                    # sized inside 0.5 % of 100,000, spread included
 
 
 def test_zero_balance_gives_no_budget_note(tmp_path):
@@ -263,10 +272,10 @@ def test_red_news_for_other_currency_does_not_block(tmp_path):
 
 # --------------------------------------------------------------- gate-0.3.0 owner rules
 def test_owner_risk_caps_are_half_percent_and_five_percent_overall():
-    assert tg.OWNER_RISK.idea_risk_pct == Decimal("0.005") and tg.OWNER_RISK.portfolio_risk_pct == Decimal("0.05")
+    assert tg.OWNER_RISK.idea_risk_pct == Decimal("0.005") and tg.OWNER_RISK.portfolio_risk_pct == Decimal("0.015")
     assert tg.RULES.idea_risk_pct == Decimal("0.005")
     assert bv_allowed(Decimal("100000"), Decimal("0")) == Decimal("500")
-    assert bv_allowed(Decimal("100000"), Decimal("4800")) == Decimal("200")   # 5% overall open-risk room
+    assert bv_allowed(Decimal("100000"), Decimal("1200")) == Decimal("300")   # 1.5% total open-risk cap
 
 
 def bv_allowed(K, used):

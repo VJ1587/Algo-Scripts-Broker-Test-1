@@ -105,7 +105,11 @@ bars:
 # Account daily caps are keyed by account id / risk_profile, never by login number.
 risk:
   idea_risk_pct: 0.005
+  idea_risk_ceiling_pct: 0.005   # hard ceiling; a higher config value is rejected
+  personal_daily_loss_pct: 0.01  # vi's own daily limit, independent of firm caps
+  day_halt_enabled: true         # one-loss halt; vi is still choosing between this and the 1% daily limit
   day_halt_ideas: 1
+  open_risk_cap_pct: 0.015       # local total open-risk cap
   overall_drawdown_pct: 0.05
   accounts:
     trade_prime:
@@ -116,6 +120,7 @@ risk:
       # Official FundingPips 2-Step Pro. vi's buffers sit on top: 5% overall, 0.5% per trade, one-trade day halt.
       phase: evaluation          # evaluation | master
       account_size: 10000
+      account_size_confirmed: false   # needs owner confirmation
       swing_addon: false
       reward_cycle: weekly       # weekly | on_demand
       max_loss_pct: 0.06         # static, of starting account size

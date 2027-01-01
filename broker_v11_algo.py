@@ -1532,10 +1532,10 @@ class Backtester:
             )
         return risklim.new_trade_block_reason(
             symbol=symbol,
-            new_risk=ZERO,
+            new_risk=limits.trade_risk_amount(K),
             capital=K,
             equity=equity,
-            peak_equity=self.peak_equity,
+            peak_equity=D(self.account.starting_balance),
             realized_loss_today=self._realized_loss_today(),
             account_key=account_key,
             open_risk_by_symbol=self._open_risk_by_symbol(),

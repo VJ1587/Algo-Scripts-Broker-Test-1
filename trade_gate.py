@@ -69,7 +69,7 @@ RULES = bv.StrategyConfig()     # geometry; per-trade risk default is the owner 
 # 5% overall drawdown. Day-loss halt scales with the configured per-trade risk.
 RISK_LIMITS = risklim.load_risk_limits()
 OWNER_RISK = replace(RULES, idea_risk_pct=RISK_LIMITS.idea_risk_pct,
-                     portfolio_risk_pct=RISK_LIMITS.overall_drawdown_pct)
+                     portfolio_risk_pct=RISK_LIMITS.open_risk_cap_pct)
 MIN_COUNTED = 3                 # [OWNER gate-0.3.0] any 3+ of C1-C6, named by the owner before every ticket
 LOG = logging.getLogger("trade_gate")
 BASE = Path(__file__).resolve().parent
@@ -239,19 +239,31 @@ def cost_per_lot(acct: Account, spec: SizeSpec, tick: Decimal) -> Decimal:
     return bv.D(acct.commission_per_lot_rt) + Decimal(acct.slippage_ticks) * tick * spec.value_per_point
 
 
-def plan_risk(entries: list[Decimal], lots: list[Decimal], stop: Decimal, spec: SizeSpec, cost: Decimal) -> Optional[Decimal]:
+def plan_risk(entries: list[Decimal], lots: list[Decimal], stop: Decimal, spec: SizeSpec, cost: Decimal,
+              spread: Decimal = Decimal(0)) -> Optional[Decimal]:
     if spec.value_per_point is None or stop is None:
         return None
-    return sum((q * bv.loss_per_lot(e, stop, spec.value_per_point, cost) for e, q in zip(entries, lots)), Decimal(0))
+    # Ladder stop distance includes the spread, so a stop fill is not understated.
+    return sum((q * bv.loss_per_lot(e, stop, spec.value_per_point, cost) + q * spread * spec.value_per_point
+                for e, q in zip(entries, lots)), Decimal(0))
 
 
 def size_lots(entries: list[Decimal], weights: list[Decimal], stop: Decimal, spec: SizeSpec, cost: Decimal,
-              allowed: Decimal) -> tuple[list[Decimal], str]:
+              allowed: Decimal, spread: Decimal = Decimal(0)) -> tuple[list[Decimal], str]:
     """v1.0 sizing: lots = allowed risk / weighted loss per lot, split by weight, each rounded DOWN."""
     if spec.value_per_point is None:
         return [], "no contract value for this account and symbol: enter lots yourself"
     venue = SimpleNamespace(qty_step=spec.vol_step, min_qty=spec.vol_min, max_qty=spec.vol_max)
-    res = bv.size_ladder(entries, weights, stop, spec.value_per_point, cost, allowed, venue)
+    # Widen the stop distance by the spread so sized risk matches plan_risk.
+    stop_for_size = stop
+    if spread and entries:
+        direction = 1 if stop < entries[0] else -1
+        stop_for_size = stop - direction * spread
+    res = bv.size_ladder(entries, weights, stop_for_size, spec.value_per_point, cost, allowed, venue)
+    if spec.vol_min >= 1 and entries and stop is not None:
+        one = bv.loss_per_lot(entries[0], stop, spec.value_per_point, cost)
+        if one > allowed:
+            return [], "one futures contract risks more than the per-trade limit"
     return res.quantities, ("" if res.ok else res.reason)
 
 
@@ -342,12 +354,74 @@ class Mt5Session:
             price = getattr(p, "price_open", 0.0)
             vol = getattr(p, "volume", None) or getattr(p, "volume_current", 0.0)
             if not p.sl:
-                warns.append(f"{sym} #{p.ticket} has no stop: its risk is not counted (unbounded)")
-                continue
+                raise ValueError(f"{sym} #{p.ticket} has no stop: risk snapshot cannot be built")
             s = self.mt5.symbol_info(sym)
             v = bv.D(s.trade_tick_value) / bv.D(s.trade_tick_size)
             used += abs(bv.D(price) - bv.D(p.sl)) * v * bv.D(vol)
         return bv.capital_base(bv.D(a.balance), bv.D(a.equity)), used, warns
+
+    def risk_snapshot(self) -> dict:
+        """Balance, equity, day-start values, peak, realized loss, open stop risk, inactivity."""
+        a = self.mt5.account_info()
+        if a is None:
+            raise ValueError("MT5 account_info unavailable")
+        balance, equity = bv.D(a.balance), bv.D(a.equity)
+        open_risk = Decimal(0)
+        open_by_symbol = {}
+        for p in list(self.mt5.positions_get() or []) + list(self.mt5.orders_get() or []):
+            if not getattr(p, "sl", 0):
+                raise ValueError(f"{p.symbol} #{p.ticket} has no stop")
+            info = self.mt5.symbol_info(p.symbol)
+            if info is None:
+                raise ValueError(f"no symbol info for {p.symbol}")
+            v = bv.D(info.trade_tick_value) / bv.D(info.trade_tick_size)
+            vol = getattr(p, "volume", None) or getattr(p, "volume_current", 0.0)
+            risk = abs(bv.D(getattr(p, "price_open", 0.0)) - bv.D(p.sl)) * v * bv.D(vol)
+            open_risk += risk
+            key = risklim.normalize_symbol(p.symbol)
+            open_by_symbol[key] = open_by_symbol.get(key, Decimal(0)) + risk
+        now = pd.Timestamp.now(tz=sc.UTC)
+        day = str(risklim.server_day_id(now))
+        state_path = Path(__file__).resolve().parent / "logs" / "risk_day_state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        acct_state = state.get(self.acct.id) or {}
+        if acct_state.get("server_day") != day:
+            acct_state = {"server_day": day, "day_start_balance": str(balance), "day_start_equity": str(equity),
+                          "starting_balance": acct_state.get("starting_balance") or str(balance),
+                          "peak_equity": str(equity)}
+        peak = max(bv.D(acct_state.get("peak_equity") or equity), equity)
+        acct_state["peak_equity"] = str(peak)
+        state[self.acct.id] = acct_state
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        deals = self.client.deals(3) if hasattr(self.client, "deals") else []
+        realized = Decimal(0)
+        last_close = None
+        for d in deals:
+            # MT5 deal entry 1 = out, a fully closed trade leg
+            if int(d.get("entry", 0)) != 1:
+                continue
+            ts = pd.Timestamp(d["time"])
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            if str(risklim.server_day_id(ts)) == day:
+                realized += max(Decimal(0), -bv.D(d.get("profit", 0)))
+            if last_close is None or ts > last_close:
+                last_close = ts
+        if last_close is None:
+            raise ValueError("no closed trade in deal history: inactivity days unknown")
+        days = int((now - last_close).total_seconds() // 86400)
+        return {
+            "balance": balance, "equity": equity,
+            "day_start_balance": bv.D(acct_state["day_start_balance"]),
+            "day_start_equity": bv.D(acct_state["day_start_equity"]),
+            "starting_balance": bv.D(acct_state["starting_balance"]),
+            "peak_equity": peak,
+            "realized_loss_today": realized,
+            "open_stop_risk": open_risk,
+            "open_risk_by_symbol": open_by_symbol,
+            "days_since_closed_trade": days,
+        }
 
     def quote(self, symbol: str) -> tuple[Optional[Decimal], Optional[Decimal], float]:
         tk = self.mt5.symbol_info_tick(self.acct.venue_symbol(symbol))
@@ -590,8 +664,8 @@ class Gate:
         say = self.p.say
         say(f"\nTrade gate {GATE_VERSION}. Scan {meta['asof_utc']} UTC ({meta['run_type']}, config "
             f"{meta['config_version']}), {age_h:.1f}h old. Nothing is sent without CONFIRM.")
-        if age_h > self.settings["max_scan_age_hours"] and not self.p.yes(
-                f"The scan is older than {self.settings['max_scan_age_hours']:.0f}h; prices may have moved. Continue anyway?"):
+        if age_h > self.settings["max_scan_age_hours"]:
+            say(f"Scan is older than {self.settings['max_scan_age_hours']:.0f}h. Blocked.")
             return []
         cands = candidates(scan, include_developing)
         if not cands:
@@ -676,9 +750,9 @@ class Gate:
 
     def ticket_for(self, row: dict, stamp: str, inst: sc.Instrument, acct: Account) -> Optional[Ticket]:
         say = self.p.say
-        if acct.risk_profile or acct.id == "blaze_100k_manual":
+        if acct.id == "blaze_100k_manual" or acct.risk_profile == "blaze":
             say(f"  {acct.label}: use blaze_manual.py with fresh account/quote inputs. "
-                "The legacy 2%/5% sizing, ladder, override and order paths are disabled for this tagged account.")
+                "The legacy sizing, ladder, override and order paths are disabled for this tagged account.")
             return None
         tick = tick_of(inst)
         t = Ticket(uuid.uuid4().hex[:10], stamp, row, acct)
@@ -700,7 +774,12 @@ class Gate:
             if acct.platform == "mt5":
                 t.notes.append("MT5 not connected: manual only for this ticket")
             vpp = acct.value_per_point.get(row["symbol"])
-            spec = SizeSpec(None if vpp is None else bv.D(vpp), source="accounts.yaml")
+            futures = getattr(inst, "asset", "") in ("gold", "spx", "oil", "ndx") or row["symbol"] in ("GC", "ES", "CL", "NQ")
+            spec = SizeSpec(None if vpp is None else bv.D(vpp),
+                            vol_min=Decimal(1) if futures else Decimal("0.01"),
+                            vol_max=Decimal(100),
+                            vol_step=Decimal(1) if futures else Decimal("0.01"),
+                            source="accounts.yaml")
             K = self.ask_decimal(f"{acct.label}: equity to size from ({acct.currency}), blank = enter lots yourself")
             used = self.ask_decimal(f"{acct.label}: risk already open on this account ({acct.currency})", "0") if K else None
         if K is not None and K <= 0:
@@ -710,20 +789,39 @@ class Gate:
         elif K:
             t.capital = K
             limits = risklim.load_risk_limits(self.cfg)
-            snap = {}
-            if sess and hasattr(sess, "risk_snapshot"):
-                snap = sess.risk_snapshot() or {}
+            if not sess:
+                snap = manual_snapshot(self.base, acct, K)
+            elif not hasattr(sess, "risk_snapshot"):
+                say("  ! risk snapshot cannot be built")
+                return self.finish(t, "blocked", "risk snapshot cannot be built")
+            else:
+                snap = None
+            try:
+                if snap is None:
+                    snap = sess.risk_snapshot()
+            except Exception as exc:  # noqa: BLE001
+                say(f"  ! risk snapshot cannot be built: {exc}")
+                return self.finish(t, "blocked", f"risk snapshot cannot be built: {exc}")
+            if not snap:
+                say("  ! risk snapshot cannot be built")
+                return self.finish(t, "blocked", "risk snapshot cannot be built")
+            halt = load_halt(self.base, risklim.account_key_of(acct))
+            if halt:
+                say(f"  ! halt still active: {halt}. Clear it with: python trade_gate.py --clear-halt {risklim.account_key_of(acct)}")
+                return self.finish(t, "blocked", halt)
             block = risklim.new_trade_block_reason(
                 symbol=row["symbol"],
                 new_risk=Decimal(0),
                 capital=K,
-                equity=Decimal(str(snap.get("equity", K))),
-                peak_equity=Decimal(str(snap.get("peak_equity", K))),
+                equity=Decimal(str(snap["equity"])),
+                peak_equity=Decimal(str(snap["starting_balance"])),
                 realized_loss_today=Decimal(str(snap.get("realized_loss_today", 0))),
                 account_key=risklim.account_key_of(acct),
                 open_risk_by_symbol=snap.get("open_risk_by_symbol") or {},
                 limits=limits,
             )
+            if not block:
+                block = risklim.daily_projection_block(snap, Decimal(0), risklim.account_key_of(acct), limits)
             if block:
                 say(f"  ! {block}")
                 return self.finish(t, "blocked", block)
@@ -746,7 +844,7 @@ class Gate:
                     say(f"  ! {news_block}")
                     return self.finish(t, "blocked", news_block)
             owner = replace(OWNER_RISK, idea_risk_pct=limits.idea_risk_pct,
-                            portfolio_risk_pct=limits.overall_drawdown_pct)
+                            portfolio_risk_pct=limits.open_risk_cap_pct)
             t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), owner)
             if (risklim.account_key_of(acct) == "fundingpips"
                     and str(fp_rules.get("phase")) == "master"
@@ -770,11 +868,16 @@ class Gate:
         # modification loop
         while True:
             self.reprice_route(t, sess, inst)
+            spread = Decimal(0)
+            if sess:
+                bid, ask, _age = sess.quote(row["symbol"])
+                if bid is not None and ask is not None:
+                    spread = abs(ask - bid)
             if not t.lots_manual and t.stop is not None and t.allowed is not None and t.entries:
-                t.lots, why = size_lots(t.entries, t.weights, t.stop, spec, cost, t.allowed)
+                t.lots, why = size_lots(t.entries, t.weights, t.stop, spec, cost, t.allowed, spread)
                 if why:
                     t.notes = [n for n in t.notes if not n.startswith("sizing:")] + [f"sizing: {why}"]
-            t.risk = plan_risk(t.entries, t.lots, t.stop, spec, cost) if t.lots else None
+            t.risk = plan_risk(t.entries, t.lots, t.stop, spec, cost, spread) if t.lots else None
             errs = validate_levels(t.direction, t.entries, t.stop, t.tp1, t.tp2, spec.min_stop)
             if not t.lots:
                 errs.append("no lot sizes")
@@ -796,18 +899,36 @@ class Gate:
                 break
             for e in apply_mods(t, text, tick):
                 say(f"  ! {e}")
-        if risklim.account_key_of(acct) == "fundingpips" and t.risk is not None:
+        if t.risk is not None:
             limits = risklim.load_risk_limits(self.cfg)
-            fp_rules = risklim.fundingpips_rules(limits)
-            snap = {}
-            if sess and hasattr(sess, "risk_snapshot"):
-                snap = dict(sess.risk_snapshot() or {})
-            snap.setdefault("equity", t.capital or Decimal(0))
-            snap.setdefault("balance", snap.get("balance", snap["equity"]))
-            fp_block = risklim.fundingpips_block_reason(fp_rules, snap, t.risk)
-            if fp_block:
-                say(f"  ! {fp_block}")
-                return self.finish(t, "blocked", fp_block)
+            try:
+                if sess and hasattr(sess, "risk_snapshot"):
+                    snap = sess.risk_snapshot()
+                elif not sess:
+                    snap = manual_snapshot(self.base, acct, t.capital or Decimal(0))
+                else:
+                    snap = None
+            except Exception as exc:  # noqa: BLE001
+                return self.finish(t, "blocked", f"risk snapshot cannot be built: {exc}")
+            if not snap:
+                return self.finish(t, "blocked", "risk snapshot cannot be built")
+            daily_block = risklim.daily_projection_block(snap, t.risk, risklim.account_key_of(acct), limits)
+            if daily_block:
+                persist_halt(self.base, risklim.account_key_of(acct), daily_block)
+                say(f"  ! {daily_block}")
+                return self.finish(t, "blocked", daily_block)
+            if not risklim.bucket_allows(row["symbol"], t.risk, snap.get("open_risk_by_symbol") or {}, t.capital or Decimal(0), limits):
+                why = "correlation bucket already holds one trade of risk"
+                say(f"  ! {why}")
+                return self.finish(t, "blocked", why)
+            if risklim.account_key_of(acct) == "fundingpips":
+                fp_block = risklim.fundingpips_block_reason(risklim.fundingpips_rules(limits), snap, t.risk)
+                if fp_block:
+                    persist_halt(self.base, "fundingpips", fp_block)
+                    say(f"  ! {fp_block}")
+                    return self.finish(t, "blocked", fp_block)
+            if spec.vol_min >= 1 and t.risk > (t.capital or Decimal(0)) * limits.idea_risk_pct:
+                return self.finish(t, "blocked", "one futures contract risks more than the per-trade limit")
         # news at decision time [OWNER cfg-0.6.0]
         blackout = self.news_check(inst, t)
         if blackout:
@@ -825,9 +946,7 @@ class Gate:
             say(f"  algo not allowed: {why}. Ticket stays manual.")
         if t.over_risk():
             say(f"  ! risk {t.risk:,.2f} is above the allowed {t.allowed:,.2f}")
-            if self.p.ask(f"Type {OVERRIDE_WORD} to keep this size anyway, anything else cancels") != OVERRIDE_WORD:
-                return self.finish(t, "cancelled", "risk above ceiling")
-            t.notes.append("risk ceiling OVERRIDE by owner")
+            return self.finish(t, "blocked", "risk above ceiling")
         # final confirm
         say("\nFINAL TICKET")
         for line in t.lines():
@@ -952,14 +1071,73 @@ class Gate:
         return self.finish(t, "sent (algo)", "")
 
 
+def _halt_path(base: Path) -> Path:
+    return Path(base) / "logs" / "risk_halts.json"
+
+
+def manual_snapshot(base: Path, acct: Account, equity: Decimal) -> dict:
+    """Manual accounts have no MT5 session. Persist the first equity of the server day as the day start."""
+    day = str(risklim.server_day_id(pd.Timestamp.now(tz=sc.UTC)))
+    path = Path(base) / "logs" / "risk_day_state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    rec = state.get(acct.id) or {}
+    if rec.get("server_day") != day:
+        rec = {"server_day": day, "day_start_balance": str(equity), "day_start_equity": str(equity),
+               "starting_balance": rec.get("starting_balance") or str(equity)}
+    state[acct.id] = rec
+    path.write_text(json.dumps(state), encoding="utf-8")
+    return {
+        "balance": equity, "equity": equity,
+        "day_start_balance": Decimal(rec["day_start_balance"]),
+        "day_start_equity": Decimal(rec["day_start_equity"]),
+        "starting_balance": Decimal(rec["starting_balance"]),
+        "peak_equity": equity, "realized_loss_today": Decimal(0),
+        "open_stop_risk": Decimal(0), "open_risk_by_symbol": {},
+        "days_since_closed_trade": 0,
+    }
+
+
+def load_halt(base: Path, account_key: str) -> Optional[str]:
+    path = _halt_path(base)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return (data.get(account_key) or {}).get("reason")
+
+
+def persist_halt(base: Path, account_key: str, reason: str) -> None:
+    path = _halt_path(base)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    data[account_key] = {"reason": reason}
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def clear_halt(base: Path, account_key: str) -> None:
+    """Clear a persisted halt on purpose. Command: python trade_gate.py --clear-halt ACCOUNT_KEY"""
+    path = _halt_path(base)
+    if not path.exists():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop(account_key, None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Trade gate: owner approval before any order")
     ap.add_argument("--scan", help="scan JSON to review (default: latest live scan in output/)")
     ap.add_argument("--accounts", default=str(BASE / "accounts.yaml"))
     ap.add_argument("--config", default=str(BASE / "scanner_config.yaml"))
     ap.add_argument("--include-developing", action="store_true", help="also list developing setups")
+    ap.add_argument("--clear-halt", metavar="ACCOUNT_KEY",
+                    help="clear a persisted risk halt on purpose: python trade_gate.py --clear-halt fundingpips")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    if a.clear_halt:
+        clear_halt(BASE, a.clear_halt)
+        print(f"cleared halt for {a.clear_halt}")
+        return 0
     cfg = sc.load_config(Path(a.config))
     accounts, settings = load_accounts(Path(a.accounts))
     scan = Path(a.scan) if a.scan else latest_scan(BASE / cfg["paths"]["output_dir"])
