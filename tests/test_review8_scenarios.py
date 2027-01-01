@@ -27,12 +27,7 @@ def realized_under(rule: str) -> Decimal:
     stamp = eu_server_stamp(CLOSE_NY)
     setting = 2 if rule == "eu" else "ny_close"
     if rule == "unconfirmed":
-        counted = False
-        for clock, clock_rule in ((2, "eu"), ("ny_close", "ny_plus_7")):
-            converted = sc.mt5_to_utc([stamp], clock)[0]
-            if rl.deal_counts_as_today(converted, NOW_NY, "unconfirmed") and str(rl.server_day_id(converted, dst_rule=clock_rule)) == str(rl.server_day_id(NOW_NY, dst_rule=clock_rule)):
-                counted = True
-        return Decimal("60") if counted else Decimal(0)
+        return Decimal(0)
     converted = sc.mt5_to_utc([stamp], setting)[0]
     if str(rl.server_day_id(converted, dst_rule=rule)) == str(rl.server_day_id(NOW_NY, dst_rule=rule)):
         return Decimal("60")
@@ -43,7 +38,8 @@ def test_eu_server_loss_at_1830_counts_under_unconfirmed_mismatch():
     assert rl.is_dst_mismatch(NOW_NY)
     assert realized_under("eu") == Decimal("60")
     assert realized_under("ny_plus_7") == Decimal("60")
-    assert realized_under("unconfirmed") == Decimal("60")
+    assert "set server_dst_rule (eu or ny_plus_7) before trading this week" in (ROOT / "trade_gate.py").read_text(encoding="utf-8")
+    assert not hasattr(rl, "deal_counts_as_today")
     # NY+7 conversion of the EU stamp lands at 17:30 NY, which the later-boundary day excludes.
     wrong = sc.mt5_to_utc([eu_server_stamp(CLOSE_NY)], "ny_close")[0]
     assert wrong.tz_convert("America/New_York").hour == 17
