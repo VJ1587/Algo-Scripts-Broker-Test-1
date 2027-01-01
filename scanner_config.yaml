@@ -3,11 +3,12 @@
 # Governance (v1.0 Section 12): any change to a threshold, weight, spacing or cap requires a new
 # config_version and a one line reason in CHANGELOG below. Every scan logs the config_version it used.
 
-config_version: "cfg-0.23.0"
+config_version: "cfg-0.23.1"
 addendum_version: "v0.1"
 display_timezone: "America/Chicago"
 
 changelog:
+  - {version: "cfg-0.23.1", date: "2026-12-31", change: "H4 and Daily bars resampled from H1 on the 17:00 New York close; per-trade risk default 0.5% in config, day-loss halt scales with that risk, Trade Prime 2% / FundingPips 3% daily caps, 5% overall drawdown, USD and macro buckets", reason: "Owner confirmed 0.5% per trade to start; session bars follow the New York close"}
   - {version: "cfg-0.1.0", date: "2026-10-02", change: "Initial config from Scanner Addendum v0.1", reason: "Owner design decisions, October 2, 2026"}
   - {version: "cfg-0.1.1", date: "2026-10-05", change: "Qualified setups require C1 and 3+ technical checks; C2 is not mandatory", reason: "Owner-approved scanner eligibility update"}
   - {version: "cfg-0.2.0", date: "2026-10-06", change: "Psychological levels become fixed-width zones (FX +/-15 pips) for C2 and the ladder; zone wick tests flagged, not scored", reason: "Owner request: draw key levels as +/-15 pip zones and watch for wick tests"}
@@ -88,9 +89,8 @@ bars:
   # fx_live.include_cfds; futures use TradingView.
   fx_source: mt5              # mt5 | tradingview
   csv_dir: data/bars          # used when source = csv  (files: <SYMBOL>_<TF>.csv, TF in 1H,2H,4H,D)
-  # v1.0 Section 2 anchors bars at 00:00 UTC. TradingView's native 2H/4H bars follow each venue's
-  # session start (for example 17:00 New York for FX), so the default rebuilds 2H and 4H from 1H bars
-  # on a 00:00 UTC grid. Daily bars stay native (5,000 1H bars is not enough for 250 Daily bars).
+  # Default rebuilds 2H, 4H and Daily from 1H bars on the 17:00 New York close, not a 00:00 UTC grid.
+  # Native mode still reads venue 2H/4H/Daily bars when resample_1h is turned off.
   intraday_mode: resample_1h  # resample_1h | native
   n_bars_1h: 5000             # tvDatafeed maximum per request
   n_bars_native: 1500
@@ -99,6 +99,68 @@ bars:
   min_completed_bars: 250     # v1.0 Section 2
   request_pause_sec: 1.0
   retries: 3
+
+# ---------------------------------------------------------------- owner risk (cfg-0.23.1)
+# Per-trade risk is adjustable. Default 0.5% to start. Day-loss halt = one trade of the configured risk.
+# Account daily caps are keyed by account id / risk_profile, never by login number.
+risk:
+  idea_risk_pct: 0.005
+  idea_risk_ceiling_pct: 0.005   # hard ceiling; a higher config value is rejected
+  personal_daily_loss_pct: 0.01  # vi's own daily limit, independent of firm caps
+  day_halt_enabled: true         # one-loss halt; vi is still choosing between this and the 1% daily limit
+  day_halt_ideas: 1
+  open_risk_cap_pct: 0.015       # local total open-risk cap
+  overall_drawdown_pct: 0.05
+  limits_scope: per_account          # per_account | combined
+  limits_scope_confirmed: false      # pending owner confirmation
+  server_dst_rule: unconfirmed       # ny_plus_7 | eu | unconfirmed
+  accounts:
+    trade_prime:
+      account_size: 100000
+      account_size_confirmed: false   # $100K placeholder, pending confirmation
+      daily_loss_pct: 0.02
+      overall_drawdown_pct: 0.05
+      rules_status: pending official rules
+    forexcom:
+      # FOREX.com MT5 brokerage. Identified by this config key. Login and server come from FOREXCOM_LOGIN and FOREXCOM_SERVER.
+      account_size: null
+      account_size_confirmed: false
+      idea_risk_pct: 0.005
+      idea_risk_ceiling_pct: 0.005
+      personal_daily_loss_pct: 0.01
+      overall_drawdown_pct: 0.05
+      day_halt_enabled: true
+      day_halt_ideas: 1
+      proposed_idea_risk_pct: 0.02
+      proposed_idea_risk_ceiling_pct: 0.02
+      proposed_personal_daily_loss_pct: 0.04
+      proposed_overall_drawdown_pct: 0.15
+      proposed_day_halt_enabled: false
+      proposed_open_risk_cap_pct: 0.04   # placeholder pending the owner
+      proposed_limits_confirmed: false   # owner has not confirmed the proposed brokerage limits
+      rules_status: proposed brokerage limits unconfirmed; prop limits apply until confirmed
+    fundingpips:
+      # Official FundingPips 2-Step Pro. vi's buffers sit on top: 5% overall, 0.5% per trade, one-trade day halt.
+      phase: evaluation          # evaluation | master
+      account_size: 10000
+      account_size_confirmed: false   # needs owner confirmation
+      swing_addon: false
+      reward_cycle: weekly       # weekly | on_demand
+      max_loss_pct: 0.06         # static, of starting account size
+      daily_loss_pct: 0.03       # of max(day start balance, day start equity); resets at MT5 server midnight
+      daily_loss_base: max_start_balance_equity
+      daily_reset: server_midnight
+      equity_based: true
+      overall_drawdown_pct: 0.05 # vi buffer under the official 6% static max loss
+      inactivity_warn_days: 25
+      inactivity_breach_days: 30
+      master_news_window_minutes: 5
+      master_idea_risk_pct: 0.01 # on-demand warning level; gate caps a new idea below this
+      profit_target_pct: 0.06    # phase 1 and phase 2; closed profit only
+      rules_status: official 2-step pro
+  buckets:
+    usd: [GBPUSD, USDCAD, USDJPY]
+    macro: [ES, CL, XAUUSD, GC, SPX500]
 
 # ---------------------------------------------------------------- dynamics layer (cfg-0.13.0), logged only
 # Dynamic Structure and Personality Layer v0.1 [Dyn 7.4]. Every value is a test default; nothing here decides.

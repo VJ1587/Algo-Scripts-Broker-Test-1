@@ -33,6 +33,8 @@ import numpy as np
 import pandas as pd
 
 import market_structure as ms  # structure msema-1 (Work/dev/decisions/0004)
+import session_bars as sess
+import risk_limits as risklim
 
 # ==============================================================================
 # CONFIG
@@ -57,8 +59,11 @@ class StrategyConfig:
     route: str = "L"  # "L" = three leg ladder, "M" = confirmed market entry. Never both (Route isolation).
 
     # ---- Confirmed risk ceilings (Section 7). Never optimize these upward. ----
-    idea_risk_pct: Decimal = Decimal("0.02")
+    idea_risk_pct: Decimal = Decimal("0.005")   # owner default 0.5% per trade; adjustable
     portfolio_risk_pct: Decimal = Decimal("0.05")
+    day_halt_ideas: Decimal = Decimal("1")      # halt new trades after this many trades of realized loss
+    overall_drawdown_pct: Decimal = Decimal("0.05")
+    daily_loss_pct: Decimal | None = None       # set from account config key; Trade Prime 2%, FundingPips 3%
 
     # ---- Confirmed ladder, stop and target geometry (Sections 5, 6) ----
     ladder_ratios: tuple = (Decimal("0.382"), Decimal("0.5"), Decimal("0.618"))
@@ -311,8 +316,8 @@ bid and ask OHLC. Columns:
     ask_open, ask_high, ask_low, ask_close
 If ask columns are missing you may supply a 'spread' column (price units).
 
-Daily, 4H and 2H bars are built from the same bid stream, anchored at 00:00 UTC,
-half open intervals, and become available only at their closing timestamp.
+Daily, 4H and 2H bars are built from the same bid stream on the 17:00 New York
+close, half open intervals, and become available only at their closing timestamp.
 """
 
 
@@ -377,13 +382,17 @@ def validate_quotes(df: pd.DataFrame, max_gap: str = "3h", holidays: set | None 
 
 
 def resample_quotes(df: pd.DataFrame, rule: str) -> pd.DataFrame:
-    """Aggregate to a higher timeframe anchored at 00:00 UTC. No synthetic empty candles."""
+    """Aggregate to a higher timeframe on the 17:00 New York close. No synthetic empty candles."""
     agg = {
         "bid_open": "first", "bid_high": "max", "bid_low": "min", "bid_close": "last",
         "ask_open": "first", "ask_high": "max", "ask_low": "min", "ask_close": "last",
     }
-    out = df.resample(rule, origin="epoch", label="left", closed="left").agg(agg).dropna()
-    out["close_time"] = out.index + pd.Timedelta(rule)
+    tf = {"24h": "D", "4h": "H4", "2h": "H2", "1D": "D", "4H": "H4", "2H": "H2"}.get(rule, rule)
+    out = sess.resample_ny_close(df, tf, agg=agg)
+    if out.empty:
+        return out
+    closes = [sess.session_close_utc(ts, tf) for ts in out.index]
+    out["close_time"] = pd.DatetimeIndex(closes)
     return out
 
 
@@ -738,7 +747,7 @@ def capital_base(balance: Decimal, equity: Decimal) -> Decimal:
 
 
 def allowed_idea_risk(K: Decimal, used_risk: Decimal, cfg) -> Decimal:
-    """Smaller of 2% of K and whatever remains under the 5% portfolio ceiling."""
+    """Smaller of the configured per-trade risk (default 0.5% of K) and remaining portfolio room."""
     if K <= 0:
         return ZERO
     available = max(ZERO, cfg.portfolio_risk_pct * K - used_risk)
@@ -1033,7 +1042,7 @@ Event order at every timestamp t (spec X03):
 
 ZERO = Decimal(0)
 NS_PER_DAY = 86_400 * 1_000_000_000
-TF_RULES = {"D": "24h", "H4": "4h", "H2": "2h"}  # tick-like rules keep the 00:00 UTC epoch anchor
+TF_RULES = {"D": "24h", "H4": "4h", "H2": "2h"}  # rebuilt on the 17:00 New York close
 
 
 # =============================================================================== records
@@ -1187,6 +1196,14 @@ class Backtester:
         self.rejections: Counter = Counter()
         self.equity_curve: list[tuple] = []
         self._seq = 0
+        self.peak_equity = D(account.starting_balance)
+        self._session_date = None
+        self._session_start_balance = D(account.starting_balance)
+        self.risk_limits = risklim.RiskLimits(
+            idea_risk_pct=cfg.idea_risk_pct,
+            overall_drawdown_pct=getattr(cfg, "overall_drawdown_pct", risklim.DEFAULT_OVERALL_DD_PCT),
+            day_halt_ideas=getattr(cfg, "day_halt_ideas", risklim.DEFAULT_DAY_HALT_IDEAS),
+        )
         self.labels = []
         if news is None and cfg.news_filter:
             self.labels.append("news gate omitted")
@@ -1263,8 +1280,12 @@ class Backtester:
             s.last_day = day
 
         if live:
+            self._roll_risk_session(t)
             self._portfolio_checks(t)
-            self.equity_curve.append((t, self.balance, self._equity()))
+            eq = self._equity()
+            if eq > self.peak_equity:
+                self.peak_equity = eq
+            self.equity_curve.append((t, self.balance, eq))
 
         # 4 and 5. closed bars and new entries
         candidates = []
@@ -1458,6 +1479,71 @@ class Backtester:
                 for leg in idea.open_legs():
                     eq += (liq - leg.fill_price) * idea.direction * leg.open_qty * self._V(s, leg.V)
         return eq
+
+    def _session_date_of(self, t) -> object:
+        ts = pd.Timestamp(t, tz="UTC").tz_convert(sess.ET_TZ)
+        return (ts + pd.Timedelta(hours=7)).date()
+
+    def _roll_risk_session(self, t) -> None:
+        day = self._session_date_of(t)
+        if self._session_date != day:
+            self._session_date = day
+            self._session_start_balance = self.balance
+
+    def _realized_loss_today(self) -> Decimal:
+        return max(ZERO, self._session_start_balance - self.balance)
+
+    def _open_risk_by_symbol(self) -> dict:
+        out = {}
+        for s in self.syms.values():
+            idea = s.active_idea
+            if not idea:
+                continue
+            risk = ZERO
+            for leg in idea.legs:
+                if leg.status == "PENDING":
+                    risk += pending_reserved_risk(leg.entry_price, idea.stop, leg.planned_qty,
+                                                  leg.V, leg.cost_per_lot)
+                elif leg.open_qty > 0:
+                    remaining = leg.cost_per_lot - s.spec.commission_per_lot_rt / 2 * self.cfg.cost_multiplier
+                    risk += open_leg_risk(idea.direction, leg.fill_price, idea.stop,
+                                          self._liq_price(s, idea.direction), leg.open_qty,
+                                          self._V(s, leg.V), max(ZERO, remaining))
+            out[s.symbol] = risk
+        return out
+
+    def _bucket_room(self, symbol: str, K: Decimal) -> Decimal:
+        limits = self.risk_limits
+        if risklim.bucket_name(symbol, limits) is None:
+            return limits.trade_risk_amount(K, risklim.account_key_of(self.account))
+        used = risklim.bucket_open_risk(symbol, self._open_risk_by_symbol(), limits)
+        return max(ZERO, limits.trade_risk_amount(K, risklim.account_key_of(self.account)) - used)
+
+    def _new_trade_block(self, symbol: str, K: Decimal, equity: Decimal) -> str | None:
+        limits = self.risk_limits
+        account_key = risklim.account_key_of(self.account)
+        daily = getattr(self.cfg, "daily_loss_pct", None)
+        if daily is not None:
+            limits = risklim.RiskLimits(
+                idea_risk_pct=limits.idea_risk_pct,
+                overall_drawdown_pct=limits.overall_drawdown_pct,
+                day_halt_ideas=limits.day_halt_ideas,
+                account_daily_caps={**limits.account_daily_caps, account_key: D(daily)},
+                account_rules=limits.account_rules,
+                idea_risk_ceiling_pct=limits.idea_risk_ceiling_pct,
+                limits_scope=limits.limits_scope,
+            )
+        return risklim.new_trade_block_reason(
+            symbol=symbol,
+            new_risk=limits.trade_risk_amount(K, account_key),
+            capital=K,
+            equity=equity,
+            peak_equity=D(self.account.starting_balance),
+            realized_loss_today=self._realized_loss_today(),
+            account_key=account_key,
+            open_risk_by_symbol=self._open_risk_by_symbol(),
+            limits=limits,
+        )
 
     def _used_risk(self) -> Decimal:
         used = ZERO
@@ -1780,7 +1866,13 @@ class Backtester:
         if K <= 0:
             raise ValueError("non positive capital base")
         used = self._used_risk()
+        block = self._new_trade_block(s.symbol, K, equity)
+        if block:
+            raise ValueError(block)
         allowed = allowed_idea_risk(K, used, self.cfg)
+        allowed = min(allowed, self._bucket_room(s.symbol, K))
+        if allowed <= 0:
+            raise ValueError("correlation bucket already holds one trade of risk")
         if route == "L":
             res = size_ladder(plan.entries, self.cfg.ladder_weights, plan.stop, V, cost, allowed, s.spec)
         else:
@@ -1899,8 +1991,10 @@ def selftest() -> None:
     assert fx_stop == Decimal("1.10535")
     print("PASS FX stop at exactly 89.3%: 1.10535")
 
-    assert allowed_idea_risk(Decimal("100000"), Decimal("4000"), cfg) == Decimal("1000")
-    print("PASS two ideas at 2% each: third idea capped at 1%")
+    assert cfg.idea_risk_pct == Decimal("0.005")
+    assert allowed_idea_risk(Decimal("100000"), Decimal("0"), cfg) == Decimal("500")
+    assert allowed_idea_risk(Decimal("100000"), Decimal("4800"), cfg) == Decimal("200")
+    print("PASS default 0.5% idea risk; 5% portfolio leaves $200 after $4,800 used")
 
     ok, failing = check_ladder_levels([Decimal("1.2500"), Decimal("1.2400"), Decimal("1.2250")], 0.025, 0.0005)
     assert not ok and failing == [Decimal("1.2400")]

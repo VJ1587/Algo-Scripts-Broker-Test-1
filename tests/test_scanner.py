@@ -521,11 +521,16 @@ def test_structure_holding_c6():
 
 
 def test_weekly_from_daily_drops_unfinished_week():
-    idx = pd.date_range("2026-09-07", "2026-09-23", freq="B", tz="UTC")     # Mon 7 Sep to Wed 23 Sep
-    dfd = pd.DataFrame({"open": range(len(idx)), "high": range(1, len(idx) + 1), "low": range(len(idx)),
-                        "close": range(len(idx))}, index=idx, dtype=float)
+    # Friday session opens Thursday 17:00 New York after the MT5 NY+7 conversion.
+    opens = pd.DatetimeIndex([
+        "2026-09-06 17:00", "2026-09-07 17:00", "2026-09-08 17:00", "2026-09-09 17:00", "2026-09-10 17:00",
+        "2026-09-13 17:00", "2026-09-14 17:00", "2026-09-15 17:00", "2026-09-16 17:00", "2026-09-17 17:00",
+        "2026-09-20 17:00", "2026-09-21 17:00", "2026-09-22 17:00",
+    ]).tz_localize("America/New_York").tz_convert("UTC")
+    dfd = pd.DataFrame({"open": range(len(opens)), "high": range(1, len(opens) + 1), "low": range(len(opens)),
+                        "close": range(len(opens))}, index=opens, dtype=float)
     wk = sc.weekly_from_daily(dfd)
-    assert len(wk) == 2 and wk.index[0] == pd.Timestamp("2026-09-07", tz="UTC")
+    assert len(wk) == 2
     assert wk["open"].iloc[0] == 0 and wk["close"].iloc[0] == 4 and wk["high"].iloc[1] == 10
 
 

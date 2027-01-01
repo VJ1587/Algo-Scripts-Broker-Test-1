@@ -829,7 +829,8 @@ def write_outputs(signals: list[Signal], errs: list[str], asof: pd.Timestamp, ou
                          " ".join(map(str, s.targets)), s.risk_ticks, s.risk_usd, s.bar_time, s.note])
     import sys as _motion_sys
     from pathlib import Path as _MotionPath
-    _motion_dir = str(_MotionPath(__file__).resolve().parents[5] / "shared")
+    _here = _MotionPath(__file__).resolve()
+    _motion_dir = str((_here.parents[5] if len(_here.parents) > 5 else _here.parent) / "shared")
     if _motion_dir not in _motion_sys.path:
         _motion_sys.path.append(_motion_dir)
     try:

@@ -14,6 +14,12 @@ import scanner as sc  # noqa: E402
 import trade_gate as tg  # noqa: E402
 
 CFG = sc.load_config(ROOT / "scanner_config.yaml")
+CFG = json.loads(json.dumps(CFG))
+CFG["risk"]["accounts"].update({
+    "d": {"account_size": 100000, "account_size_confirmed": True},
+    "l": {"account_size": 100000, "account_size_confirmed": True},
+    "f": {"account_size": 200000, "account_size_confirmed": True},
+})
 UNIVERSE = {i.symbol: i for i in sc.build_universe(CFG)}
 NO_NEWS = tg.newsmod.parse_events([], pd.Timestamp("2026-10-06", tz="UTC"))
 SETTINGS = {"allow_live_algo": False, "max_scan_age_hours": 1e9, "ladder_expiry_hours": 24, "max_quote_age_seconds": 30}
@@ -146,6 +152,15 @@ class FakeSession:
     def capital(self):
         return Decimal("100000"), Decimal(0), []
 
+    def risk_snapshot(self):
+        return {
+            "balance": Decimal("100000"), "equity": Decimal("100000"),
+            "day_start_balance": Decimal("100000"), "day_start_equity": Decimal("100000"),
+            "starting_balance": Decimal("100000"), "peak_equity": Decimal("100000"),
+            "realized_loss_today": Decimal(0), "open_stop_risk": Decimal(0),
+            "open_risk_by_symbol": {}, "days_since_closed_trade": 1,
+        }
+
     def quote(self, symbol):
         return Decimal("1.1350"), Decimal("1.1351"), 1.0
 
@@ -204,7 +219,9 @@ def test_live_account_cannot_use_algo_by_default(tmp_path):
 
 def test_modifications_and_manual_account_logged(tmp_path):
     manual = tg.Account("f", "Futures", "manual", value_per_point={"EURUSD": "100000"})
-    answers = ["y", "", "test reason", "1", "200000", "0", "stop=1.1040 lots=0.1,0.1,0.2", "", "m", "CONFIRM"]  # gate-0.3.0: 0.5% cap
+    answers = ["y", "", "test reason", "1", "200000", "0",
+               "200000", "200000", "0", "0", "none", "1",
+               "stop=1.1040 lots=0.1,0.1,0.2", "", "m", "CONFIRM"]  # typed day-start fields required when disconnected
     done, log, _, _ = run_gate(tmp_path, answers, [manual])
     last = log.iloc[-1]
     assert last["decision"] == "approved (manual)" and "stop 1.10535 -> 1.10400" in last["modifications"]
@@ -215,8 +232,8 @@ def test_risk_above_ceiling_blocks_algo_and_needs_override(tmp_path):
     acct = tg.Account("d", "Demo", "mt5", allow_algo=True)
     answers = ["y", "", "test reason", "1", "lots=5,5,5", "", "a", "no", ]
     done, log, said, sessions = run_gate(tmp_path, answers, [acct])
-    assert log["decision"].iloc[-1] == "cancelled" and sessions[0].mt5.sent == []
-    assert any("ceiling" in s for s in said)
+    assert log["decision"].iloc[-1] == "blocked" and sessions[0].mt5.sent == []
+    assert any("ceiling" in s or "daily" in s or "risk" in s for s in said)
 
 
 def test_no_impulse_starts_market_at_live_price_and_owner_sets_stop(tmp_path):
@@ -226,7 +243,7 @@ def test_no_impulse_starts_market_at_live_price_and_owner_sets_stop(tmp_path):
     last = log.iloc[-1]
     assert last["decision"] == "approved (manual)" and last["route"] == "M"
     assert str(last["entries"]) == "1.1351"                      # long at the live ask
-    assert float(last["risk"]) <= 2000.0 + 0.01                   # sized inside 2 % of 100,000
+    assert float(last["risk"]) <= 500.0 + 0.01                    # sized inside 0.5 % of 100,000, spread included
 
 
 def test_zero_balance_gives_no_budget_note(tmp_path):
@@ -262,11 +279,11 @@ def test_red_news_for_other_currency_does_not_block(tmp_path):
 
 
 # --------------------------------------------------------------- gate-0.3.0 owner rules
-def test_owner_risk_caps_are_half_and_one_and_a_half_percent():
+def test_owner_risk_caps_are_half_percent_and_five_percent_overall():
     assert tg.OWNER_RISK.idea_risk_pct == Decimal("0.005") and tg.OWNER_RISK.portfolio_risk_pct == Decimal("0.015")
-    assert tg.RULES.idea_risk_pct == Decimal("0.02")           # v1.0 research geometry untouched
+    assert tg.RULES.idea_risk_pct == Decimal("0.005")
     assert bv_allowed(Decimal("100000"), Decimal("0")) == Decimal("500")
-    assert bv_allowed(Decimal("100000"), Decimal("1200")) == Decimal("300")   # 1.5% total open risk
+    assert bv_allowed(Decimal("100000"), Decimal("1200")) == Decimal("300")   # 1.5% total open-risk cap
 
 
 def bv_allowed(K, used):

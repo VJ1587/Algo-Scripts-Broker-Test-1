@@ -123,6 +123,7 @@ import market_structure as mstruct
 import structure_read as sread
 import news as newsmod
 import trade_plan as tplan
+import session_bars as sess
 
 try:
     import yaml
@@ -260,6 +261,11 @@ def resample_utc(df1h: pd.DataFrame, tf: str) -> pd.DataFrame:
     return out.dropna(subset=["open", "close"])
 
 
+def resample_ny_close(df1h: pd.DataFrame, tf: str) -> pd.DataFrame:
+    """Build 2H, 4H or Daily bars from 1H bars on the 17:00 New York close."""
+    return sess.resample_ny_close(df1h, tf)
+
+
 def completed(df: pd.DataFrame, tf: str, asof: pd.Timestamp) -> pd.DataFrame:
     """[v1.0 2] A bar becomes available only at its closing timestamp."""
     if df.empty:
@@ -395,10 +401,8 @@ class DemoSource(BarSource):
         if tf == TF_1H:
             return h
         if tf == TF_D:
-            g = h.resample("1D")
-            return pd.DataFrame({"open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
-                                 "close": g["close"].last()}).dropna()
-        return resample_utc(h, tf)
+            return resample_ny_close(h, TF_D)
+        return resample_ny_close(h, tf)
 
     def provider(self, inst: Instrument) -> str:
         return f"demo:{inst.symbol}"
@@ -417,11 +421,7 @@ def mt5_to_utc(server_secs, server_time: Any = "ny_close") -> pd.DatetimeIndex:
     """MT5 stamps bars, ticks and deals in broker server time written as if it were UTC.
     ny_close: server clock = New York time + 7h (UTC+3 in US summer, UTC+2 in winter), so the daily
     bar opens at the 17:00 New York close. An integer is a fixed server offset in hours."""
-    naive = pd.to_datetime(np.asarray(server_secs, dtype="int64"), unit="s")
-    if server_time == "ny_close":
-        et = pd.DatetimeIndex(naive - pd.Timedelta(hours=7)).tz_localize(ET_TZ, ambiguous=False, nonexistent="shift_forward")
-        return et.tz_convert(UTC)
-    return pd.DatetimeIndex(naive - pd.Timedelta(hours=float(server_time))).tz_localize(UTC)
+    return sess.mt5_server_to_utc(server_secs, server_time)
 
 
 def pip_size(symbol: str) -> float:
@@ -543,7 +543,7 @@ class Mt5Client:
         # history_deals_get reads the arguments as server time; pad both ends so the window is never short
         now = datetime.now()
         ds = self.mt5.history_deals_get(now - timedelta(days=days + 1), now + timedelta(days=2)) or []
-        return [{"ticket": d.ticket, "position_id": d.position_id, "time": self.ts(d.time), "type": d.type,
+        return [{"ticket": d.ticket, "position_id": d.position_id, "time": self.ts(d.time), "server_time": int(d.time), "type": d.type,
                  "entry": d.entry, "symbol": self.scanner_symbol(d.symbol), "mt5_symbol": d.symbol, "volume": d.volume,
                  "price": d.price, "profit": d.profit, "commission": d.commission, "swap": d.swap,
                  "fee": getattr(d, "fee", 0.0), "comment": d.comment} for d in ds]
@@ -776,14 +776,15 @@ def load_instrument_bars(src: BarSource, inst: Instrument, cfg: dict, asof: pd.T
         h1 = completed(src.get(inst, TF_1H), TF_1H, asof)
         _H1_FOR_TRADE_FILTER[inst.symbol] = h1   # cfg-0.21.0: read by trade_filter_display only (display only)
         for tf in (TF_2H, TF_4H):
-            r = resample_utc(h1, tf)
+            r = resample_ny_close(h1, tf)
             r = r[(r.index + TF_DELTA[tf]) <= asof]
             bars[tf] = r
+        bars[TF_D] = completed(resample_ny_close(h1, TF_D), TF_D, daily_cutoff)
     else:
         for tf in (TF_2H, TF_4H):
             bars[tf] = completed(src.get(inst, tf), tf, asof)
-    # [Add 4] pre NY: Daily bias stays frozen from the evening run -> cut Daily at the evening run time
-    bars[TF_D] = completed(src.get(inst, TF_D), TF_D, daily_cutoff)
+        # [Add 4] pre NY: Daily bias stays frozen from the evening run -> cut Daily at the evening run time
+        bars[TF_D] = completed(src.get(inst, TF_D), TF_D, daily_cutoff)
     # [Dyn 1.1] cfg-0.13.0: the full pull (1,300 bars) feeds the dynamics layer; the v1.0 scoring keeps its
     # 400 bar window because the Daily bias walk is path dependent (see the decision record)
     bars[dyn.TF_D_FULL] = bars[TF_D]
@@ -1403,15 +1404,13 @@ def counter_swing(seq: list[Pivot], direction: str, tol: float = 0.0) -> bool:
 
 
 def weekly_from_daily(dfd: pd.DataFrame) -> pd.DataFrame:
-    """Weekly bars (Monday open) built from Daily bars; the current week is dropped until its Friday bar is in."""
-    if dfd.empty:
-        return dfd
-    d = dfd[["open", "high", "low", "close"]].assign(fri=dfd.index.dayofweek == 4)
-    wk = (d.resample("W-MON", closed="left", label="left")
-          .agg({"open": "first", "high": "max", "low": "min", "close": "last", "fri": "max"}).dropna(subset=["close"]))
-    if len(wk) and not bool(wk["fri"].iloc[-1]):
-        wk = wk.iloc[:-1]
-    return wk.drop(columns="fri")
+    """Weekly bars from Daily bars on the 17:00 New York close.
+
+    After the MT5 NY+7 conversion the Friday session opens Thursday 17:00 New York,
+    so Friday is recognized from the session close rather than dayofweek == 4.
+    The current week is dropped until that Friday session is in.
+    """
+    return sess.weekly_from_daily_ny(dfd)
 
 
 def trendline_signal(df4: pd.DataFrame, pivots4: list[Pivot], df2: pd.DataFrame, direction: str,
@@ -2900,7 +2899,7 @@ def write_outputs(out_dir: Path, meta: dict, top: list[Row], all_rows: list[Row]
     import sys as _motion_sys
     from pathlib import Path as _MotionPath
     _here = _MotionPath(__file__).resolve()
-    _motion_dir = str((_here.parents[5] if len(_here.parents) > 5 else _here.parent) / "shared")
+    _motion_dir = str(_here.parents[5] / "shared") if len(_here.parents) > 5 else str(_here.parent / "shared")
     if _motion_dir not in _motion_sys.path:
         _motion_sys.path.append(_motion_dir)
     try:
