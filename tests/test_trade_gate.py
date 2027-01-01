@@ -214,7 +214,7 @@ def test_live_account_cannot_use_algo_by_default(tmp_path):
 def test_modifications_and_manual_account_logged(tmp_path):
     manual = tg.Account("f", "Futures", "manual", value_per_point={"EURUSD": "100000"})
     answers = ["y", "", "test reason", "1", "200000", "0",
-               "200000", "200000", "0", "0", "1",
+               "200000", "200000", "0", "0", "none", "1",
                "stop=1.1040 lots=0.1,0.1,0.2", "", "m", "CONFIRM"]  # typed day-start fields required when disconnected
     done, log, _, _ = run_gate(tmp_path, answers, [manual])
     last = log.iloc[-1]

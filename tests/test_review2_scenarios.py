@@ -126,8 +126,8 @@ def test_limit_halt_is_persisted_on_the_first_block(tmp_path):
 
 def test_typed_half_es_contract_is_rejected(tmp_path):
     acct = tg.Account("f", "Futures", "manual", value_per_point={"ES": "50"})
-    answers = ["y", "1 2 4 5", "test reason", "1", "100000", "0",
-               "100000", "100000", "0", "0", "1",
+    answers = ["y", "1 2 4 5", "test reason", "1", "200000", "0",
+               "200000", "200000", "0", "0", "none", "1",
                "stop=4960 lots=0.5,0.5,0.5", "", "m", "CONFIRM"]
     it = iter(answers)
     gate = tg.Gate([acct], SETTINGS, CFG, base=tmp_path,

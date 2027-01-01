@@ -39,6 +39,14 @@ accounts:
     currency: USD
     risk_profile: trade_prime          # 2% daily and 5% overall are placeholders, pending official rules
 
+  - id: forexcom
+    label: FOREX.com MT5
+    platform: mt5
+    login: null
+    allow_algo: false
+    currency: USD
+    risk_profile: forexcom             # server Forex.com-Live 536; limits keyed by forexcom, never by login
+
   - id: fundingpips
     label: FundingPips
     platform: mt5

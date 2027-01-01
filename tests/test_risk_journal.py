@@ -89,7 +89,7 @@ def test_gate_unknown_contract_value_blocks_confirmation(tmp_path):
     import trade_gate as tg
     from tests.test_trade_gate import run_gate
     manual = tg.Account('f','Futures','manual')
-    answers = ['y','','test reason','1','200000','0','200000','200000','0','0','1','stop=1.1040 lots=0.1,0.1,0.2','','m','CONFIRM']
+    answers = ['y','','test reason','1','200000','0','200000','200000','0','0','none','1','stop=1.1040 lots=0.1,0.1,0.2','','m','CONFIRM']
     done,log,_,_ = run_gate(tmp_path,answers,[manual])
     assert not done
     assert log.iloc[-1]['decision'] == 'failed (nothing sent)'

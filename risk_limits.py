@@ -43,13 +43,51 @@ class RiskLimits:
     account_rules: dict = field(default_factory=dict)
     usd_bucket: tuple = USD_BUCKET
     macro_bucket: tuple = MACRO_BUCKET
+    idea_risk_ceiling_pct: Decimal = IDEA_RISK_CEILING
+    limits_scope: str = "per_account"
 
     @property
     def day_halt_pct(self) -> Decimal:
         return self.idea_risk_pct * self.day_halt_ideas
 
-    def trade_risk_amount(self, capital: Decimal) -> Decimal:
-        return D(capital) * self.idea_risk_pct
+    def _spec(self, account_key: str) -> dict:
+        return dict(self.account_rules.get(str(account_key)) or {})
+
+    def _confirmed_proposed(self, account_key: str) -> bool:
+        return bool(self._spec(account_key).get("proposed_limits_confirmed", False))
+
+    def idea_pct_for(self, account_key: str = "") -> Decimal:
+        spec = self._spec(account_key)
+        if self._confirmed_proposed(account_key) and "proposed_idea_risk_pct" in spec:
+            return D(spec["proposed_idea_risk_pct"])
+        if "idea_risk_pct" in spec:
+            return D(spec["idea_risk_pct"])
+        return self.idea_risk_pct
+
+    def ceiling_for(self, account_key: str = "") -> Decimal:
+        spec = self._spec(account_key)
+        if self._confirmed_proposed(account_key) and "proposed_idea_risk_ceiling_pct" in spec:
+            return D(spec["proposed_idea_risk_ceiling_pct"])
+        if "idea_risk_ceiling_pct" in spec:
+            return D(spec["idea_risk_ceiling_pct"])
+        return self.idea_risk_ceiling_pct
+
+    def personal_daily_for(self, account_key: str = "") -> Decimal:
+        spec = self._spec(account_key)
+        if self._confirmed_proposed(account_key) and "proposed_personal_daily_loss_pct" in spec:
+            return D(spec["proposed_personal_daily_loss_pct"])
+        if "personal_daily_loss_pct" in spec:
+            return D(spec["personal_daily_loss_pct"])
+        return self.personal_daily_loss_pct
+
+    def day_halt_for(self, account_key: str = "") -> tuple:
+        spec = self._spec(account_key)
+        enabled = self.day_halt_enabled if "day_halt_enabled" not in spec else bool(spec["day_halt_enabled"])
+        ideas = self.day_halt_ideas if "day_halt_ideas" not in spec else D(spec["day_halt_ideas"])
+        return enabled and ideas > 0, ideas
+
+    def trade_risk_amount(self, capital: Decimal, account_key: str = "") -> Decimal:
+        return D(capital) * self.idea_pct_for(account_key)
 
     def daily_cap_pct(self, account_key: str) -> Optional[Decimal]:
         if not account_key:
@@ -57,19 +95,22 @@ class RiskLimits:
         return self.account_daily_caps.get(str(account_key))
 
     def overall_pct_for(self, account_key: str) -> Decimal:
-        spec = self.account_rules.get(str(account_key)) or {}
+        spec = self._spec(account_key)
+        if self._confirmed_proposed(account_key) and "proposed_overall_drawdown_pct" in spec:
+            return D(spec["proposed_overall_drawdown_pct"])
         if "overall_drawdown_pct" in spec:
             return D(spec["overall_drawdown_pct"])
         return self.overall_drawdown_pct
 
     def effective_daily_pct(self, account_key: str) -> Optional[Decimal]:
         """Lowest of the personal daily limit, the firm daily cap, and the one-loss halt when enabled."""
-        caps = [self.personal_daily_loss_pct]
+        caps = [self.personal_daily_for(account_key)]
         firm = self.daily_cap_pct(account_key)
         if firm is not None:
             caps.append(firm)
-        if self.day_halt_enabled and self.day_halt_ideas > 0:
-            caps.append(self.idea_risk_pct * self.day_halt_ideas)
+        halt_on, ideas = self.day_halt_for(account_key)
+        if halt_on:
+            caps.append(self.idea_pct_for(account_key) * ideas)
         return min(caps)
 
 
@@ -89,8 +130,17 @@ def load_risk_limits(cfg: Optional[Mapping] = None) -> RiskLimits:
     ceiling = D(raw.get("idea_risk_ceiling_pct", IDEA_RISK_CEILING))
     if idea > ceiling:
         raise ValueError(f"idea_risk_pct {idea} is above the hard ceiling {ceiling}")
+    for key, spec in rules.items():
+        acct_idea = D(spec["idea_risk_pct"]) if "idea_risk_pct" in spec else idea
+        acct_ceil = D(spec["idea_risk_ceiling_pct"]) if "idea_risk_ceiling_pct" in spec else ceiling
+        if spec.get("proposed_limits_confirmed") and "proposed_idea_risk_pct" in spec:
+            acct_idea = D(spec["proposed_idea_risk_pct"])
+            acct_ceil = D(spec.get("proposed_idea_risk_ceiling_pct", spec["proposed_idea_risk_pct"]))
+        if acct_idea > acct_ceil:
+            raise ValueError(f"{key} idea_risk_pct {acct_idea} is above the hard ceiling {acct_ceil}")
     halt_ideas = D(raw.get("day_halt_ideas", DEFAULT_DAY_HALT_IDEAS))
     halt_on = bool(raw.get("day_halt_enabled", True)) and halt_ideas > 0
+    scope = str(raw.get("limits_scope", "per_account"))
     return RiskLimits(
         idea_risk_pct=idea,
         personal_daily_loss_pct=D(raw.get("personal_daily_loss_pct", DEFAULT_PERSONAL_DAILY_PCT)),
@@ -102,6 +152,8 @@ def load_risk_limits(cfg: Optional[Mapping] = None) -> RiskLimits:
         account_rules=rules,
         usd_bucket=tuple(buckets.get("usd") or USD_BUCKET),
         macro_bucket=tuple(buckets.get("macro") or MACRO_BUCKET),
+        idea_risk_ceiling_pct=ceiling,
+        limits_scope=scope,
     )
 
 
@@ -135,13 +187,14 @@ def bucket_open_risk(symbol: str, open_risk_by_symbol: Mapping[str, Decimal], li
     return total
 
 
-def day_loss_halted(realized_loss: Decimal, capital: Decimal, limits: RiskLimits) -> bool:
+def day_loss_halted(realized_loss: Decimal, capital: Decimal, limits: RiskLimits, account_key: str = "") -> bool:
     """Halt once realized loss reaches one configured trade of risk. Off when the switch is disabled."""
-    if not limits.day_halt_enabled or limits.day_halt_ideas <= 0:
+    halt_on, ideas = limits.day_halt_for(account_key)
+    if not halt_on:
         return False
     if capital <= 0:
         return True
-    return D(realized_loss) >= limits.trade_risk_amount(capital) * limits.day_halt_ideas
+    return D(realized_loss) >= limits.trade_risk_amount(capital, account_key) * ideas
 
 
 def daily_cap_breached(realized_loss: Decimal, capital: Decimal, account_key: str, limits: RiskLimits) -> bool:
@@ -164,12 +217,23 @@ def overall_drawdown_breached(starting_balance: Decimal, equity: Decimal, limits
 
 
 def bucket_allows(symbol: str, new_risk: Decimal, open_risk_by_symbol: Mapping[str, Decimal],
-                  capital: Decimal, limits: RiskLimits) -> bool:
+                  capital: Decimal, limits: RiskLimits, account_key: str = "") -> bool:
     """A USD or macro bucket may not hold more than one per-trade risk unit."""
-    if bucket_name(symbol, limits) is None:
+    spec = limits.account_rules.get(str(account_key)) or {}
+    buckets = spec.get("buckets")
+    if buckets:
+        scoped = RiskLimits(
+            idea_risk_pct=limits.idea_risk_pct,
+            account_rules=limits.account_rules,
+            usd_bucket=tuple(buckets.get("usd") or limits.usd_bucket),
+            macro_bucket=tuple(buckets.get("macro") or limits.macro_bucket),
+        )
+    else:
+        scoped = limits
+    if bucket_name(symbol, scoped) is None:
         return True
-    combined = bucket_open_risk(symbol, open_risk_by_symbol, limits) + D(new_risk)
-    return combined <= limits.trade_risk_amount(capital)
+    combined = bucket_open_risk(symbol, open_risk_by_symbol, scoped) + D(new_risk)
+    return combined <= limits.trade_risk_amount(capital, account_key)
 
 
 def daily_projection_block(snap: Mapping, new_risk, account_key: str, limits: RiskLimits) -> Optional[str]:
@@ -205,18 +269,19 @@ def new_trade_block_reason(
 ) -> Optional[str]:
     if not account_key:
         return "unknown account key"
-    if day_loss_halted(realized_loss_today, capital, limits):
-        pct = limits.day_halt_pct * 100
+    if day_loss_halted(realized_loss_today, capital, limits, account_key):
+        _on, ideas = limits.day_halt_for(account_key)
+        pct = limits.idea_pct_for(account_key) * ideas * 100
         return f"day-loss halt: realized loss reached one trade of risk ({pct:g}%)"
     if daily_cap_breached(realized_loss_today, capital, account_key or "mt5_demo", limits):
-        cap = (limits.effective_daily_pct(account_key) or limits.personal_daily_loss_pct) * 100
+        cap = (limits.effective_daily_pct(account_key) or limits.personal_daily_for(account_key)) * 100
         return f"daily loss cap {cap:g}% reached for account {account_key}"
     start = peak_equity  # caller passes starting balance in this argument after the review fix
     if overall_drawdown_breached(start, equity, limits, account_key):
         return f"overall drawdown cap {limits.overall_pct_for(account_key) * 100:g}% reached"
-    if not bucket_allows(symbol, new_risk, open_risk_by_symbol, capital, limits):
+    if not bucket_allows(symbol, new_risk, open_risk_by_symbol, capital, limits, account_key):
         name = bucket_name(symbol, limits)
-        return f"{name} bucket already holds one trade of risk ({limits.idea_risk_pct * 100:g}%)"
+        return f"{name} bucket already holds one trade of risk ({limits.idea_pct_for(account_key) * 100:g}%)"
     return None
 
 
@@ -224,20 +289,20 @@ def fundingpips_rules(limits: RiskLimits) -> dict:
     return dict(limits.account_rules.get("fundingpips") or {})
 
 
-def _mismatch_week(ny) -> bool:
-    """US and EU DST dates differ for about Mar 8-29 and Oct 25-Nov 1 in 2026, and the same pattern yearly."""
-    year = int(ny.year)
-    # Second Sunday in March through last Sunday in March; last Sunday in October through first Sunday in November.
+def is_dst_mismatch(ts) -> bool:
+    """True when America/New_York to Europe/Athens is not the usual 7 hours."""
     import pandas as pd
-    march = pd.Timestamp(year=year, month=3, day=1, tz=ny.tz)
-    us_spring = march + pd.Timedelta(days=(6 - march.day_of_week) % 7 + 7)
-    eu_spring = march + pd.Timedelta(days=(6 - march.day_of_week) % 7 + 21)
-    nov = pd.Timestamp(year=year, month=11, day=1, tz=ny.tz)
-    us_fall = nov + pd.Timedelta(days=(6 - nov.day_of_week) % 7)
-    oct_ = pd.Timestamp(year=year, month=10, day=31, tz=ny.tz)
-    eu_fall = oct_ - pd.Timedelta(days=(oct_.day_of_week + 1) % 7)
-    day = ny.normalize()
-    return (us_spring <= day < eu_spring) or (eu_fall <= day < us_fall)
+    from zoneinfo import ZoneInfo
+    t = pd.Timestamp(ts)
+    if t.tzinfo is None:
+        t = t.tz_localize("UTC")
+    ny = t.tz_convert("America/New_York").to_pydatetime()
+    athens = ny.astimezone(ZoneInfo("Europe/Athens"))
+    return (athens.utcoffset() - ny.utcoffset()) != pd.Timedelta(hours=7).to_pytimedelta()
+
+
+def _mismatch_week(ny) -> bool:
+    return is_dst_mismatch(ny)
 
 
 def server_day_id(ts, dst_rule: str = "ny_plus_7", server_now=None) -> object:
@@ -268,6 +333,13 @@ def server_day_id(ts, dst_rule: str = "ny_plus_7", server_now=None) -> object:
         # started under EU time. Use the earlier calendar id so the day does not roll early.
         return min(ny_day, eu_day)
     return ny_day
+
+
+def day_start_equity_from_fallback(day_start_balance, midnight_open_profit=None, carried_stop_risk=0) -> Decimal:
+    """Midnight equity. Unknown open profit uses carried stop risk. Never max(balance, current equity)."""
+    if midnight_open_profit is not None:
+        return D(day_start_balance) + D(midnight_open_profit)
+    return D(day_start_balance) + D(carried_stop_risk)
 
 
 def day_start_balance_from_history(balance, deals_since_midnight) -> Decimal:

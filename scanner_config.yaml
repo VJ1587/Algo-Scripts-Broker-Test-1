@@ -115,12 +115,38 @@ risk:
   limits_scope_confirmed: false      # pending owner confirmation
   server_dst_rule: unconfirmed       # ny_plus_7 | eu | unconfirmed
   accounts:
+    d:
+      account_size: 100000
+      account_size_confirmed: true
+    l:
+      account_size: 100000
+      account_size_confirmed: true
+    f:
+      account_size: 200000
+      account_size_confirmed: true
     trade_prime:
       account_size: 100000
       account_size_confirmed: false   # $100K placeholder, pending confirmation
       daily_loss_pct: 0.02
       overall_drawdown_pct: 0.05
       rules_status: pending official rules
+    forexcom:
+      # FOREX.com MT5 brokerage. Identified by this config key, never by login.
+      server: Forex.com-Live 536
+      account_size: null
+      account_size_confirmed: false
+      idea_risk_pct: 0.005
+      idea_risk_ceiling_pct: 0.005
+      personal_daily_loss_pct: 0.01
+      overall_drawdown_pct: 0.05
+      day_halt_enabled: true
+      day_halt_ideas: 1
+      proposed_idea_risk_pct: 0.02
+      proposed_idea_risk_ceiling_pct: 0.02
+      proposed_personal_daily_loss_pct: 0.04
+      proposed_overall_drawdown_pct: 0.15
+      proposed_limits_confirmed: false   # owner has not confirmed the proposed brokerage limits
+      rules_status: proposed brokerage limits unconfirmed; prop limits apply until confirmed
     fundingpips:
       # Official FundingPips 2-Step Pro. vi's buffers sit on top: 5% overall, 0.5% per trade, one-trade day halt.
       phase: evaluation          # evaluation | master

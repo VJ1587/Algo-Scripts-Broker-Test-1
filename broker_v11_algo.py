@@ -1515,9 +1515,9 @@ class Backtester:
     def _bucket_room(self, symbol: str, K: Decimal) -> Decimal:
         limits = self.risk_limits
         if risklim.bucket_name(symbol, limits) is None:
-            return limits.trade_risk_amount(K)
+            return limits.trade_risk_amount(K, risklim.account_key_of(self.account))
         used = risklim.bucket_open_risk(symbol, self._open_risk_by_symbol(), limits)
-        return max(ZERO, limits.trade_risk_amount(K) - used)
+        return max(ZERO, limits.trade_risk_amount(K, risklim.account_key_of(self.account)) - used)
 
     def _new_trade_block(self, symbol: str, K: Decimal, equity: Decimal) -> str | None:
         limits = self.risk_limits
@@ -1529,10 +1529,13 @@ class Backtester:
                 overall_drawdown_pct=limits.overall_drawdown_pct,
                 day_halt_ideas=limits.day_halt_ideas,
                 account_daily_caps={**limits.account_daily_caps, account_key: D(daily)},
+                account_rules=limits.account_rules,
+                idea_risk_ceiling_pct=limits.idea_risk_ceiling_pct,
+                limits_scope=limits.limits_scope,
             )
         return risklim.new_trade_block_reason(
             symbol=symbol,
-            new_risk=limits.trade_risk_amount(K),
+            new_risk=limits.trade_risk_amount(K, account_key),
             capital=K,
             equity=equity,
             peak_equity=D(self.account.starting_balance),
