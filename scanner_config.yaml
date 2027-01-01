@@ -111,8 +111,13 @@ risk:
   day_halt_ideas: 1
   open_risk_cap_pct: 0.015       # local total open-risk cap
   overall_drawdown_pct: 0.05
+  limits_scope: per_account          # per_account | combined
+  limits_scope_confirmed: false      # pending owner confirmation
+  server_dst_rule: unconfirmed       # ny_plus_7 | eu | unconfirmed
   accounts:
     trade_prime:
+      account_size: 100000
+      account_size_confirmed: false   # $100K placeholder, pending confirmation
       daily_loss_pct: 0.02
       overall_drawdown_pct: 0.05
       rules_status: pending official rules

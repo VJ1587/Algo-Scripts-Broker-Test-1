@@ -154,7 +154,7 @@ def test_fundingpips_master_news_blocks_evaluation_does_not():
 def test_fundingpips_master_on_demand_caps_idea_below_one_percent():
     rules = {**rl.fundingpips_rules(LIMITS), "phase": "master", "reward_cycle": "on_demand", "account_size": 10000}
     snap = {"balance": 10000, "equity": 10000, "day_start_balance": 10000, "day_start_equity": 10000,
-            "days_since_closed_trade": 1}
+            "days_since_closed_trade": 1, "holds_overnight_or_weekend": False}
     assert "below 1%" in rl.fundingpips_block_reason(rules, snap, Decimal("100"))
     assert rl.fundingpips_block_reason(rules, snap, Decimal("50")) is None
 

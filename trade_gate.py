@@ -381,41 +381,78 @@ class Mt5Session:
             key = risklim.normalize_symbol(p.symbol)
             open_by_symbol[key] = open_by_symbol.get(key, Decimal(0)) + risk
         now = pd.Timestamp.now(tz=sc.UTC)
-        day = str(risklim.server_day_id(now))
+        server_now = None
+        try:
+            tick = self.mt5.symbol_info_tick(next(iter(self.acct.symbols.values()), "EURUSD"))
+            if tick and getattr(tick, "time", 0):
+                server_now = pd.to_datetime(int(tick.time), unit="s")
+        except Exception:  # noqa: BLE001
+            server_now = None
+        try:
+            dst_rule = str(sc.load_config(Path(__file__).resolve().parent / "scanner_config.yaml").get("risk", {}).get("server_dst_rule", "unconfirmed"))
+        except Exception:  # noqa: BLE001
+            dst_rule = "unconfirmed"
+        day = str(risklim.server_day_id(now, dst_rule=dst_rule, server_now=server_now))
+        server_offset = None
+        if server_now is not None:
+            server_offset = pd.Timestamp(server_now) - now.tz_convert("UTC").tz_localize(None)
         state_path = Path(__file__).resolve().parent / "logs" / "risk_day_state.json"
         state_path.parent.mkdir(parents=True, exist_ok=True)
         state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
         acct_state = state.get(self.acct.id) or {}
-        if acct_state.get("server_day") != day:
-            acct_state = {"server_day": day, "day_start_balance": str(balance), "day_start_equity": str(equity),
-                          "starting_balance": acct_state.get("starting_balance") or str(balance),
-                          "peak_equity": str(equity)}
-        peak = max(bv.D(acct_state.get("peak_equity") or equity), equity)
-        acct_state["peak_equity"] = str(peak)
-        state[self.acct.id] = acct_state
-        state_path.write_text(json.dumps(state), encoding="utf-8")
-        deals = self.client.deals(3) if hasattr(self.client, "deals") else []
+        deals = self.client.deals(31) if hasattr(self.client, "deals") else []
+        if not deals and not acct_state.get("last_closed_trade"):
+            raise ValueError("deal history unavailable: day start and inactivity cannot be established")
+        since = []
         realized = Decimal(0)
         last_close = None
+        opened_day = {}
         for d in deals:
-            # MT5 deal entry 1 = out, a fully closed trade leg
-            if int(d.get("entry", 0)) != 1:
-                continue
             ts = pd.Timestamp(d["time"])
             if ts.tzinfo is None:
                 ts = ts.tz_localize("UTC")
-            if str(risklim.server_day_id(ts)) == day:
-                realized += max(Decimal(0), -bv.D(d.get("profit", 0)))
-            if last_close is None or ts > last_close:
+            if server_offset is not None:
+                deal_day = str((ts.tz_convert("UTC").tz_localize(None) + server_offset).date())
+            else:
+                deal_day = str(risklim.server_day_id(ts, dst_rule=dst_rule, server_now=None))
+            if int(d.get("entry", 0)) == 0:
+                opened_day[d.get("position_id")] = deal_day
+            if deal_day == day:
+                since.append(d)
+                if int(d.get("entry", 0)) == 1:
+                    realized += max(Decimal(0), -bv.D(d.get("profit", 0)))
+            if int(d.get("entry", 0)) == 1 and (last_close is None or ts > last_close):
                 last_close = ts
+        day_start_balance = risklim.day_start_balance_from_history(balance, since)
+        # Equity at midnight is known only if nothing was carried across the boundary.
+        carried = False
+        for p in list(self.mt5.positions_get() or []):
+            opened = pd.Timestamp(getattr(p, "time", 0), unit="s", tz="UTC")
+            if str(risklim.server_day_id(opened)) != day:
+                carried = True
+        for d in since:
+            if int(d.get("entry", 0)) == 1 and opened_day.get(d.get("position_id")) != day:
+                carried = True
+        if carried:
+            raise ValueError("day-start equity cannot be established from MT5 history")
+        day_start_equity = day_start_balance
+        if last_close is None and acct_state.get("last_closed_trade"):
+            last_close = pd.Timestamp(acct_state["last_closed_trade"])
         if last_close is None:
-            raise ValueError("no closed trade in deal history: inactivity days unknown")
+            raise ValueError("no closed trade in 31 days of history: inactivity days unknown")
+        acct_state = {"server_day": day, "day_start_balance": str(day_start_balance),
+                      "day_start_equity": str(day_start_equity),
+                      "last_closed_trade": str(last_close),
+                      "peak_equity": str(max(bv.D(acct_state.get("peak_equity") or equity), equity))}
+        state[self.acct.id] = acct_state
+        state_path.write_text(json.dumps(state), encoding="utf-8")
         days = int((now - last_close).total_seconds() // 86400)
+        peak = bv.D(acct_state["peak_equity"])
         return {
             "balance": balance, "equity": equity,
             "day_start_balance": bv.D(acct_state["day_start_balance"]),
             "day_start_equity": bv.D(acct_state["day_start_equity"]),
-            "starting_balance": bv.D(acct_state["starting_balance"]),
+            "starting_balance": bv.D(acct_state.get("starting_balance") or 0),
             "peak_equity": peak,
             "realized_loss_today": realized,
             "open_stop_risk": open_risk,
@@ -790,7 +827,11 @@ class Gate:
             t.capital = K
             limits = risklim.load_risk_limits(self.cfg)
             if not sess:
-                snap = manual_snapshot(self.base, acct, K)
+                try:
+                    snap = self.typed_snapshot(acct, K)
+                except Exception as exc:  # noqa: BLE001
+                    say(f"  ! risk snapshot cannot be built: {exc}")
+                    return self.finish(t, "blocked", f"risk snapshot cannot be built: {exc}")
             elif not hasattr(sess, "risk_snapshot"):
                 say("  ! risk snapshot cannot be built")
                 return self.finish(t, "blocked", "risk snapshot cannot be built")
@@ -809,6 +850,17 @@ class Gate:
             if halt:
                 say(f"  ! halt still active: {halt}. Clear it with: python trade_gate.py --clear-halt {risklim.account_key_of(acct)}")
                 return self.finish(t, "blocked", halt)
+            key = risklim.account_key_of(acct)
+            rules = limits.account_rules.get(key) or {}
+            if key in limits.account_rules:
+                if rules.get("account_size") is None:
+                    persist_halt(self.base, key, "configured account_size is missing")
+                    return self.finish(t, "blocked", "configured account_size is missing")
+                snap = dict(snap)
+                snap["starting_balance"] = Decimal(str(rules["account_size"]))
+            elif not snap.get("starting_balance"):
+                snap = dict(snap)
+                snap["starting_balance"] = Decimal(str(snap["equity"]))
             block = risklim.new_trade_block_reason(
                 symbol=row["symbol"],
                 new_risk=Decimal(0),
@@ -823,6 +875,7 @@ class Gate:
             if not block:
                 block = risklim.daily_projection_block(snap, Decimal(0), risklim.account_key_of(acct), limits)
             if block:
+                persist_halt(self.base, risklim.account_key_of(acct), block)
                 say(f"  ! {block}")
                 return self.finish(t, "blocked", block)
             fp_rules = limits.account_rules.get(risklim.account_key_of(acct)) or {}
@@ -834,15 +887,20 @@ class Gate:
                 for warn in risklim.fundingpips_warnings(fp_rules, snap):
                     say(f"  ! {warn}")
                     t.notes.append(warn)
-                fp_block = risklim.fundingpips_block_reason(fp_rules, snap, Decimal(0))
-                if fp_block:
-                    say(f"  ! {fp_block}")
-                    return self.finish(t, "blocked", fp_block)
                 news_block = risklim.master_news_block(
                     fp_rules, self.news(), inst.calendar_currencies, self.now())
                 if news_block:
+                    persist_halt(self.base, "fundingpips", news_block)
                     say(f"  ! {news_block}")
                     return self.finish(t, "blocked", news_block)
+                if str(fp_rules.get("phase")) == "master" and not bool(fp_rules.get("swing_addon", False)):
+                    hold = self.p.ask("Will this trade be held overnight or over the weekend? y/n", "")
+                    snap["holds_overnight_or_weekend"] = hold.lower() in ("n", "no") and False or hold.lower() not in ("n", "no")
+                fp_block = risklim.fundingpips_block_reason(fp_rules, snap, Decimal(0))
+                if fp_block:
+                    persist_halt(self.base, "fundingpips", fp_block)
+                    say(f"  ! {fp_block}")
+                    return self.finish(t, "blocked", fp_block)
             owner = replace(OWNER_RISK, idea_risk_pct=limits.idea_risk_pct,
                             portfolio_risk_pct=limits.open_risk_cap_pct)
             t.allowed = bv.allowed_idea_risk(K, used or Decimal(0), owner)
@@ -905,7 +963,7 @@ class Gate:
                 if sess and hasattr(sess, "risk_snapshot"):
                     snap = sess.risk_snapshot()
                 elif not sess:
-                    snap = manual_snapshot(self.base, acct, t.capital or Decimal(0))
+                    snap = self.typed_snapshot(acct, t.capital or Decimal(0), reuse=True)
                 else:
                     snap = None
             except Exception as exc:  # noqa: BLE001
@@ -927,8 +985,11 @@ class Gate:
                     persist_halt(self.base, "fundingpips", fp_block)
                     say(f"  ! {fp_block}")
                     return self.finish(t, "blocked", fp_block)
-            if spec.vol_min >= 1 and t.risk > (t.capital or Decimal(0)) * limits.idea_risk_pct:
-                return self.finish(t, "blocked", "one futures contract risks more than the per-trade limit")
+            if spec.vol_min >= 1:
+                if any(q != q.to_integral_value() for q in t.lots):
+                    return self.finish(t, "blocked", "futures lots must be whole contracts")
+                if t.risk > (t.capital or Decimal(0)) * limits.idea_risk_pct:
+                    return self.finish(t, "blocked", "one futures contract risks more than the per-trade limit")
         # news at decision time [OWNER cfg-0.6.0]
         blackout = self.news_check(inst, t)
         if blackout:
@@ -964,6 +1025,31 @@ class Gate:
             say("  Approved. Place it on your platform; it is logged and will show on the journal page.")
             return self.finish(t, "approved (manual)", "")
         return self.send(t, sess, spec, inst)
+
+    def typed_snapshot(self, acct: Account, equity: Decimal, reuse: bool = False) -> dict:
+        """Disconnected MT5 or a manual account: day start, realized loss and open risk are required."""
+        if reuse and getattr(self, "_typed_snap", None):
+            return self._typed_snap
+
+        def need(label):
+            raw = self.p.ask(f"{acct.label}: {label}", "")
+            if raw == "":
+                raise ValueError(f"{label} is required when MT5 is not connected")
+            return Decimal(raw)
+
+        snap = {
+            "balance": equity, "equity": equity,
+            "day_start_balance": need("day-start balance"),
+            "day_start_equity": need("day-start equity"),
+            "starting_balance": Decimal(0),
+            "peak_equity": equity,
+            "realized_loss_today": need("today's realized loss"),
+            "open_stop_risk": need("open stop risk"),
+            "open_risk_by_symbol": {},
+            "days_since_closed_trade": int(need("days since last closed trade")),
+        }
+        self._typed_snap = snap
+        return snap
 
     def ask_decimal(self, q: str, default: str = "") -> Optional[Decimal]:
         while True:
@@ -1076,26 +1162,7 @@ def _halt_path(base: Path) -> Path:
 
 
 def manual_snapshot(base: Path, acct: Account, equity: Decimal) -> dict:
-    """Manual accounts have no MT5 session. Persist the first equity of the server day as the day start."""
-    day = str(risklim.server_day_id(pd.Timestamp.now(tz=sc.UTC)))
-    path = Path(base) / "logs" / "risk_day_state.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    rec = state.get(acct.id) or {}
-    if rec.get("server_day") != day:
-        rec = {"server_day": day, "day_start_balance": str(equity), "day_start_equity": str(equity),
-               "starting_balance": rec.get("starting_balance") or str(equity)}
-    state[acct.id] = rec
-    path.write_text(json.dumps(state), encoding="utf-8")
-    return {
-        "balance": equity, "equity": equity,
-        "day_start_balance": Decimal(rec["day_start_balance"]),
-        "day_start_equity": Decimal(rec["day_start_equity"]),
-        "starting_balance": Decimal(rec["starting_balance"]),
-        "peak_equity": equity, "realized_loss_today": Decimal(0),
-        "open_stop_risk": Decimal(0), "open_risk_by_symbol": {},
-        "days_since_closed_trade": 0,
-    }
+    raise ValueError("manual snapshot requires typed day-start balance, day-start equity, realized loss and open stop risk")
 
 
 def load_halt(base: Path, account_key: str) -> Optional[str]:

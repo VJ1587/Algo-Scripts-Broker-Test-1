@@ -224,14 +224,58 @@ def fundingpips_rules(limits: RiskLimits) -> dict:
     return dict(limits.account_rules.get("fundingpips") or {})
 
 
-def server_day_id(ts) -> object:
-    """MT5 server midnight. Server clock is New York + 7h, so the day rolls at 17:00 New York."""
+def _mismatch_week(ny) -> bool:
+    """US and EU DST dates differ for about Mar 8-29 and Oct 25-Nov 1 in 2026, and the same pattern yearly."""
+    year = int(ny.year)
+    # Second Sunday in March through last Sunday in March; last Sunday in October through first Sunday in November.
     import pandas as pd
+    march = pd.Timestamp(year=year, month=3, day=1, tz=ny.tz)
+    us_spring = march + pd.Timedelta(days=(6 - march.day_of_week) % 7 + 7)
+    eu_spring = march + pd.Timedelta(days=(6 - march.day_of_week) % 7 + 21)
+    nov = pd.Timestamp(year=year, month=11, day=1, tz=ny.tz)
+    us_fall = nov + pd.Timedelta(days=(6 - nov.day_of_week) % 7)
+    oct_ = pd.Timestamp(year=year, month=10, day=31, tz=ny.tz)
+    eu_fall = oct_ - pd.Timedelta(days=(oct_.day_of_week + 1) % 7)
+    day = ny.normalize()
+    return (us_spring <= day < eu_spring) or (eu_fall <= day < us_fall)
+
+
+def server_day_id(ts, dst_rule: str = "ny_plus_7", server_now=None) -> object:
+    """Server day id.
+
+    ny_plus_7: midnight is 17:00 New York.
+    eu: during US/EU mismatch weeks, midnight is 18:00 New York.
+    unconfirmed: outside mismatch weeks use NY+7; inside them use the later boundary.
+    If MT5 server time is supplied, the day is the server clock's calendar date.
+    """
+    import pandas as pd
+    if server_now is not None:
+        s = pd.Timestamp(server_now)
+        if s.tzinfo is not None:
+            s = s.tz_convert("UTC").tz_localize(None)
+        return s.date()
     t = pd.Timestamp(ts)
     if t.tzinfo is None:
         t = t.tz_localize("UTC")
     ny = t.tz_convert("America/New_York")
-    return (ny + pd.Timedelta(hours=7)).date()
+    ny_day = (ny + pd.Timedelta(hours=7)).date()
+    eu_day = (ny + pd.Timedelta(hours=6)).date()  # 18:00 NY boundary during mismatch
+    rule = (dst_rule or "unconfirmed").lower()
+    if rule == "eu" and _mismatch_week(ny):
+        return eu_day
+    if rule == "unconfirmed" and _mismatch_week(ny):
+        # Later boundary: the server day that has already started under NY+7 may not have
+        # started under EU time. Use the earlier calendar id so the day does not roll early.
+        return min(ny_day, eu_day)
+    return ny_day
+
+
+def day_start_balance_from_history(balance, deals_since_midnight) -> Decimal:
+    """Current balance minus net deal results since server midnight."""
+    net = Decimal(0)
+    for d in deals_since_midnight:
+        net += D(d.get("profit", 0)) + D(d.get("commission", 0)) + D(d.get("swap", 0)) + D(d.get("fee", 0))
+    return D(balance) - net
 
 
 def daily_loss_base(day_start_balance, day_start_equity) -> Decimal:
@@ -324,7 +368,8 @@ def fundingpips_block_reason(rules: Mapping, snap: Mapping, new_risk=0) -> Optio
         if idea_loss >= cap:
             return "FundingPips Master on-demand: closed plus floating loss on this idea is not below 1%"
     if str(rules.get("phase")) == "master" and not bool(rules.get("swing_addon", False)):
-        if snap.get("holds_overnight_or_weekend"):
+        # A missing hold flag is treated as a hold.
+        if snap.get("holds_overnight_or_weekend", True):
             return "FundingPips Master without Swing add-on: overnight and weekend holds are blocked"
     return None
 

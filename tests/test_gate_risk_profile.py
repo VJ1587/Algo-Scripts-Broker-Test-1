@@ -140,7 +140,7 @@ def test_master_news_and_empty_calendar_block(tmp_path):
 
 def test_master_weekend_hold_without_swing_blocks(tmp_path):
     snap = healthy_snap(holds_overnight_or_weekend=True)
-    decision, _ = run(tmp_path, snap=snap, phase="master", answers=["y", "", "test reason", "1"])
+    decision, _ = run(tmp_path, snap=snap, phase="master", answers=["y", "", "test reason", "1", "y"])
     assert decision == "blocked"
 
 
@@ -164,20 +164,13 @@ def test_idea_risk_above_ceiling_is_rejected():
         raise AssertionError("ceiling not enforced")
 
 
-def test_dst_mismatch_weeks_keep_server_midnight_at_1700_new_york():
-    # 2026: US clocks change Mar 8 and Nov 1. EU clocks change Mar 29 and Oct 25.
-    # During the mismatch weeks the NY+7 server still rolls at 17:00 New York.
-    # UTC of that boundary follows US daylight time only: 21:00 UTC while New York is on EDT,
-    # 22:00 UTC while New York is on EST. EU local time is not the boundary.
-    samples = [
-        ("2026-03-15 16:59", "2026-03-15 17:00"),  # US already EDT, EU still winter
-        ("2026-10-28 16:59", "2026-10-28 17:00"),  # EU already winter, US still EDT
-    ]
-    for before, after in samples:
-        b = pd.Timestamp(before, tz="America/New_York")
-        a = pd.Timestamp(after, tz="America/New_York")
-        assert rl.server_day_id(b) != rl.server_day_id(a)
-        assert a.tz_convert("UTC").hour == 21
+def test_dst_mismatch_weeks_use_the_later_boundary_when_rule_is_unconfirmed():
+    # Unconfirmed EU-or-NY rule: during mismatch weeks the day must not roll at 17:00 NY,
+    # because an EU server rolls at 18:00 NY. The later boundary is used.
+    before = pd.Timestamp("2026-03-15 17:30", tz="America/New_York")
+    after = pd.Timestamp("2026-03-15 18:00", tz="America/New_York")
+    assert rl.server_day_id(before, dst_rule="unconfirmed") != rl.server_day_id(after, dst_rule="unconfirmed")
+    assert rl.server_day_id(before, dst_rule="ny_plus_7") == rl.server_day_id(after, dst_rule="ny_plus_7")
 
 
 def test_stale_scan_is_blocked(tmp_path):
