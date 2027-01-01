@@ -270,7 +270,9 @@ def daily_projection_block(snap: Mapping, new_risk, account_key: str, limits: Ri
     pct = limits.effective_daily_pct(account_key)
     if pct is None:
         return "unknown account key"
-    floor = D(snap["daily_floor"]) if snap.get("daily_floor") is not None else base - base * pct
+    personal_floor = base - base * pct
+    firm_floor = D(snap["daily_floor"]) if snap.get("daily_floor") is not None else personal_floor
+    floor = max(personal_floor, firm_floor)
     projected = equity - D(snap["open_stop_risk"]) - max(D(new_risk), Decimal(0))
     if equity <= floor:
         return f"daily loss limit {pct * 100:g}% reached"
@@ -314,6 +316,13 @@ def new_trade_block_reason(
 
 def fundingpips_rules(limits: RiskLimits) -> dict:
     return dict(limits.account_rules.get("fundingpips") or {})
+
+
+def server_time_setting(rule: str, now) -> object:
+    """MT5 conversion rule. EU servers sit at UTC+2 during the US/EU mismatch weeks."""
+    if str(rule or "").lower() == "eu" and is_dst_mismatch(now):
+        return 2
+    return "ny_close"
 
 
 def is_dst_mismatch(ts) -> bool:

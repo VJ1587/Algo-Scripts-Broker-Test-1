@@ -318,7 +318,16 @@ class Mt5Session:
 
     def __init__(self, acct: Account):
         self.acct = acct
-        self.client = sc.Mt5Client({"mt5": {"terminal_path": acct.terminal_path, "server_time": "ny_close",
+        rule = "unconfirmed"
+        try:
+            rule = str(sc.load_config(BASE / "scanner_config.yaml").get("risk", {}).get("server_dst_rule", "unconfirmed"))
+        except Exception:  # noqa: BLE001
+            rule = "unconfirmed"
+        self.dst_rule = rule
+        server_time = risklim.server_time_setting(rule, pd.Timestamp.now(tz="UTC"))
+        if str(rule).lower() == "unconfirmed" and risklim.is_dst_mismatch(pd.Timestamp.now(tz="UTC")):
+            server_time = "ny_close"
+        self.client = sc.Mt5Client({"mt5": {"terminal_path": acct.terminal_path, "server_time": server_time,
                                             "symbol_map": acct.symbols}})
         self.mode: Optional[str] = None
         self.algo_on: Optional[bool] = None
@@ -407,10 +416,15 @@ class Mt5Session:
         try:
             tick = self.mt5.symbol_info_tick(next(iter(self.acct.symbols.values()), "EURUSD"))
             if tick and getattr(tick, "time", 0):
-                tick_utc = self.client.ts(int(tick.time))
-                age = abs((now - tick_utc).total_seconds())
-                if age <= 180:
-                    server_now = pd.to_datetime(int(tick.time), unit="s")
+                settings = [self.client.server_time]
+                if str(self.dst_rule).lower() == "unconfirmed" and risklim.is_dst_mismatch(now):
+                    settings = ["ny_close", 2]
+                for setting in settings:
+                    tick_utc = sc.mt5_to_utc([int(tick.time)], setting)[0]
+                    if abs((now - tick_utc).total_seconds()) <= 180:
+                        server_now = pd.to_datetime(int(tick.time), unit="s")
+                        self.client.server_time = setting
+                        break
         except Exception:  # noqa: BLE001
             server_now = None
         try:
@@ -885,7 +899,14 @@ class Gate:
                             vol_step=Decimal(1) if futures else Decimal("0.01"),
                             source="accounts.yaml")
             K = self.ask_decimal(f"{acct.label}: equity to size from ({acct.currency}), blank = enter lots yourself")
-            used = self.ask_decimal(f"{acct.label}: risk already open on this account ({acct.currency})", "0") if K else None
+            used = None
+            if K:
+                raw_used = self.p.ask(f"{acct.label}: risk already open on this account ({acct.currency})", "0")
+                try:
+                    used = parse_typed_number(raw_used or "0", "risk already open", allow_zero=True)
+                except ValueError as exc:
+                    say(f"  ! {exc}")
+                    return self.finish(t, "blocked", str(exc))
         if K is not None and K <= 0:
             t.notes.append(f"{acct.label} balance/equity is {K}: no risk budget, so lots cannot be sized; "
                            "fund the account or enter lots yourself")
@@ -953,8 +974,10 @@ class Gate:
             if getattr(self, "_typed_daily_floor", None) is not None:
                 snap["daily_floor"] = self._typed_daily_floor
                 if Decimal(str(snap["equity"])) <= self._typed_daily_floor:
-                    say("  ! equity is at or below the typed daily-loss floor")
-                    return self.finish(t, "blocked", "equity is at or below the typed daily-loss floor")
+                    why = "equity is at or below the typed daily-loss floor"
+                    persist_halt(self.base, key, why)
+                    say(f"  ! {why}")
+                    return self.finish(t, "blocked", why)
             block = risklim.new_trade_block_reason(
                 symbol=row["symbol"],
                 new_risk=Decimal(0),
@@ -1076,14 +1099,27 @@ class Gate:
                 snap["daily_floor"] = self._typed_daily_floor
             if t.holds_overnight_or_weekend is not None:
                 snap["holds_overnight_or_weekend"] = t.holds_overnight_or_weekend
+            start = Decimal(str(snap.get("starting_balance") or 0))
+            open_stop = Decimal(str(snap.get("open_stop_risk") or 0))
+            equity_now = Decimal(str(snap["equity"]))
+            if risklim.overall_drawdown_breached(start, equity_now, limits, risklim.account_key_of(acct)):
+                why = f"overall drawdown cap {limits.overall_pct_for(risklim.account_key_of(acct)) * 100:g}% reached"
+                persist_halt(self.base, risklim.account_key_of(acct), why)
+                say(f"  ! {why}")
+                return self.finish(t, "blocked", why)
+            if risklim.account_key_of(acct) == "fundingpips":
+                current_fp = risklim.fundingpips_block_reason(risklim.fundingpips_rules(limits), snap, Decimal(0))
+                if current_fp and _limit_halt(current_fp):
+                    persist_halt(self.base, "fundingpips", current_fp)
+                    say(f"  ! {current_fp}")
+                    return self.finish(t, "blocked", current_fp)
             daily_block = risklim.daily_projection_block(snap, t.risk, risklim.account_key_of(acct), limits)
             if daily_block:
                 if _limit_halt(daily_block):
                     persist_halt(self.base, risklim.account_key_of(acct), daily_block)
                 say(f"  ! {daily_block}")
                 return self.finish(t, "blocked", daily_block)
-            start = Decimal(str(snap.get("starting_balance") or 0))
-            projected_equity = Decimal(str(snap["equity"])) - t.risk
+            projected_equity = equity_now - open_stop - t.risk
             if risklim.overall_drawdown_breached(start, projected_equity, limits, risklim.account_key_of(acct)):
                 why = f"overall drawdown cap {limits.overall_pct_for(risklim.account_key_of(acct)) * 100:g}%: this trade could breach the overall limit"
                 if risklim.overall_drawdown_breached(start, Decimal(str(snap["equity"])), limits, risklim.account_key_of(acct)):
@@ -1403,11 +1439,11 @@ def clear_halt(base: Path, account_key: str) -> str:
             raise json.JSONDecodeError("not an object", path.read_text(encoding="utf-8"), 0)
     except json.JSONDecodeError:
         backup = path.with_name("risk_halts.json.corrupt")
-        backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-        path.write_text("{}", encoding="utf-8")
+        atomic_write(backup, path.read_text(encoding="utf-8"))
+        atomic_write(path, "{}")
         return f"risk_halts.json is corrupt; backup saved to {backup.name} and the halt file was reset"
     data.pop(account_key, None)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    atomic_write(path, json.dumps(data))
     return f"cleared halt for {account_key}"
 
 
@@ -1427,6 +1463,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1 if "corrupt" in message else 0
     cfg = sc.load_config(Path(a.config))
     accounts, settings = load_accounts(Path(a.accounts))
+    if any(acct.id == "forexcom" or acct.risk_profile == "forexcom" for acct in accounts):
+        if not os.environ.get("FOREXCOM_LOGIN", "").strip() or not os.environ.get("FOREXCOM_SERVER", "").strip():
+            print("FOREXCOM_LOGIN and FOREXCOM_SERVER are required")
+            return 1
     scan = Path(a.scan) if a.scan else latest_scan(BASE / cfg["paths"]["output_dir"])
     gate = Gate(accounts, settings, cfg)
     try:
